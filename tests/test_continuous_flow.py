@@ -17,6 +17,7 @@ import asyncio
 from pathlib import Path
 
 from quiz_pilot import course_orchestrator as co
+from quiz_pilot.attempt_protector import FastAttemptManager
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTRUCTION_FILES = [
@@ -211,3 +212,89 @@ def test_continuous_flow_rule_in_all_instruction_files():
         assert "Continuous Flow Rule" in text, rel
         assert ("When a tab finishes an assignment, it immediately takes "
                 "the next pending one" in text), rel
+
+
+def _run_spec_with_cache(monkeypatch, courses, plans_by_call, cache, solver,
+                         seed_memory=None):
+    """Full specialization run against a tmp cache dir; returns
+    (result, context, orchestrator)."""
+    main_page = FakePage("https://www.coursera.org/specializations/test-spec")
+    context = FakeContext(main_page)
+    browser = FakeBrowser(context)
+    calls = {}
+
+    async def fake_dedicated(ctx, url_hint):
+        return main_page
+
+    monkeypatch.setattr(co, "async_playwright", lambda: FakePlaywright(browser))
+    monkeypatch.setattr(co, "ensure_browser_visible_once", lambda *a, **k: True)
+    monkeypatch.setattr(co, "_dedicated_page", fake_dedicated)
+    monkeypatch.setattr(co, "SyllabusCrawler",
+                        make_locking_crawler(courses, plans_by_call, calls))
+    monkeypatch.setattr(co, "CourseraDirectAPI", FakeAPI)
+    monkeypatch.setattr(co.CourseOrchestrator, "_solve_item_on_page", solver)
+    orch = co.CourseOrchestrator(cdp_url="http://127.0.0.1:9222",
+                                 max_concurrency=4)
+    orch.attempt_mgr = FastAttemptManager(base_cache_dir=str(cache))
+    if seed_memory:
+        orch.attempt_mgr.quiz_memory.update(seed_memory)
+    out = asyncio.run(orch.auto_complete_specialization(
+        spec_url="https://www.coursera.org/specializations/test-spec"))
+    return out, context, orch
+
+
+def test_spec_completed_wipes_all_temp_files(monkeypatch, tmp_path):
+    a = {"title": "Course A", "slug": "course-a",
+         "url": "https://www.coursera.org/learn/course-a"}
+    q1 = {"title": "Quiz 1", "type": "quiz",
+          "url": a["url"] + "/quiz/quiz-1", "locked": False}
+    plans_by_call = {a["url"]: [[q1], []]}
+    cache = tmp_path / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "Quiz 1 [course-a]_attempt_1.json").write_text("{}", encoding="utf-8")
+    (cache / "Quiz 9 [course-b]_attempt_1.json").write_text("{}", encoding="utf-8")
+    packets = cache / "packets"
+    packets.mkdir(parents=True, exist_ok=True)
+    (packets / "pkt-old.json").write_text("{}", encoding="utf-8")
+    (cache / "quiz_analysis.md").write_text("# record", encoding="utf-8")
+
+    out, _, orch = _run_spec_with_cache(
+        monkeypatch, [a], plans_by_call, cache, FakeSolver(),
+        seed_memory={"Quiz 1 [course-a]": {"q": "a"},
+                     "Quiz 9 [course-b]": {"q": "b"}})
+
+    assert out["status"] == "completed"
+    # Per-course purge took the course-a file; the whole wipe took
+    # the rest (course-b file, packet, quiz_analysis.md).
+    assert out["temp_files_removed"] == {"temp_files_removed": 3}
+    assert not (cache / "Quiz 9 [course-b]_attempt_1.json").exists()
+    assert not (packets / "pkt-old.json").exists()
+    assert not (cache / "quiz_analysis.md").exists()
+    assert orch.attempt_mgr.quiz_memory == {}
+
+
+def test_spec_incomplete_keeps_all_temp_files(monkeypatch, tmp_path):
+    a = {"title": "Course A", "slug": "course-a",
+         "url": "https://www.coursera.org/learn/course-a"}
+    q1 = {"title": "Quiz 1", "type": "quiz",
+          "url": a["url"] + "/quiz/quiz-1", "locked": False}
+    # Crawler always returns the quiz pending: verify never empties.
+    plans_by_call = {a["url"]: [[q1]]}
+    cache = tmp_path / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    seeded = cache / "Quiz 1 [course-a]_attempt_1.json"
+    seeded.write_text("{}", encoding="utf-8")
+
+    out, _, _ = _run_spec_with_cache(
+        monkeypatch, [a], plans_by_call, cache, FakeSolver())
+
+    assert out["status"] == "incomplete"
+    assert out["temp_files_removed"] is None
+    assert seeded.exists()
+
+
+def test_temp_cleanup_rule_in_all_instruction_files():
+    for rel in INSTRUCTION_FILES:
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "Temp Cleanup Rule" in text, rel
+        assert "remove ALL temp files" in text, rel

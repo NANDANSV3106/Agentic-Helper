@@ -140,3 +140,35 @@ def test_purge_course_cache_needs_qualified_titles(tmp_path):
     assert result["attempt_files"] == 1
     assert raw.exists()  # unqualified title: not matched, left alone
     assert not qualified.exists()
+
+
+def test_purge_all_temp_removes_everything_and_clears_memory(tmp_path):
+    """Temp cleanup (2026-11-27): after a verified-complete run ALL
+    temp files go - the whole .assessment_cache folder - and the
+    in-memory quiz_memory is cleared too."""
+    cache = tmp_path / "cache"
+    mgr = FastAttemptManager(base_cache_dir=str(cache))
+    (cache / "Quiz A [course-a]_attempt_1.json").write_text("{}", encoding="utf-8")
+    (cache / "Quiz B [course-b]_attempt_1.json").write_text("{}", encoding="utf-8")
+    packets = cache / "packets"
+    packets.mkdir(parents=True, exist_ok=True)
+    (packets / "pkt-abc123.json").write_text("{}", encoding="utf-8")
+    (cache / "quiz_analysis.md").write_text("# record", encoding="utf-8")
+    telemetry = cache / "telemetry"
+    telemetry.mkdir(parents=True, exist_ok=True)
+    (telemetry / "tool_calls.jsonl").write_text("{}\n", encoding="utf-8")
+    (cache / "screenshots").mkdir(parents=True, exist_ok=True)
+    (cache / "screenshots" / "shot.png").write_text("x", encoding="utf-8")
+    mgr.quiz_memory["Quiz A [course-a]"] = {"q": "a"}
+    mgr.quiz_memory["Quiz B [course-b]"] = {"q": "b"}
+
+    result = mgr.purge_all_temp()
+
+    assert result == {"temp_files_removed": 6}
+    assert not (cache / "Quiz A [course-a]_attempt_1.json").exists()
+    assert not (cache / "Quiz B [course-b]_attempt_1.json").exists()
+    assert not (packets / "pkt-abc123.json").exists()
+    assert not (cache / "quiz_analysis.md").exists()
+    assert not (telemetry / "tool_calls.jsonl").exists()
+    assert not (cache / "screenshots" / "shot.png").exists()
+    assert mgr.quiz_memory == {}

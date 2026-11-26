@@ -735,6 +735,26 @@ class FastAttemptManager:
 
 
     @_serialized
+    def purge_all_temp(self):
+        """Remove ALL temp files after a run verifies complete
+        (2026-11-27, user request: after course completion it needs
+        to uninstall all temp files).
+
+        Deletes the whole .assessment_cache directory (attempt files,
+        packet state, screenshots, telemetry, quiz_analysis.md) and
+        the bridge file, and clears the in-memory quiz_memory. Only
+        call after the run's scope verifies complete - anything still
+        incomplete loses its saved answers. Returns a counts dict.
+        """
+        removed = 0
+        if os.path.isdir(self.base_cache_dir):
+            for _root, _dirs, files in os.walk(self.base_cache_dir):
+                removed += len(files)
+        self.quiz_memory.clear()
+        self.purge_all()
+        return {"temp_files_removed": removed}
+
+    @_serialized
     def purge_course_cache(self, course_slug=None):
         """Delete ONLY one course's assignment cache after that course
         verifies complete (2026-11-25, user request).

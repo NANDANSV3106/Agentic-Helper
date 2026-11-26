@@ -535,6 +535,19 @@ class CourseOrchestrator:
         except Exception:
             return None
 
+    def _purge_all_temp_after_completion(self, verified):
+        """Remove ALL temp files after the run's scope verifies
+        complete (2026-11-27). Returns the counts dict, or None when
+        not verified or the wipe failed - the cache is kept in that
+        case. A failed/locked quiz still needs its cache for the
+        retry."""
+        if not verified:
+            return None
+        try:
+            return self.attempt_mgr.purge_all_temp()
+        except Exception:
+            return None
+
     async def auto_complete_course(
         self,
         course_url: str,
@@ -612,6 +625,9 @@ class CourseOrchestrator:
                 "pending_after_solve": pending_after,
                 "cache_purged": self._purge_verified_course_cache(
                     plan.get("course_slug"), verified is True
+                ),
+                "temp_files_removed": self._purge_all_temp_after_completion(
+                    verified is True
                 ),
             }
 
@@ -735,6 +751,10 @@ class CourseOrchestrator:
                 purged = self._purge_verified_course_cache(slug, True)
                 if purged is not None:
                     cache_purged[slug] = purged
+            # All temp files go only when the WHOLE specialization
+            # verifies complete (2026-11-27). Anything remaining keeps
+            # its cache for the retry.
+            temp_files_removed = self._purge_all_temp_after_completion(not remaining)
             return {
                 "specialization": spec_url,
                 "status": "completed" if not remaining else "incomplete",
@@ -747,4 +767,5 @@ class CourseOrchestrator:
                 "passes": passes,
                 "details": all_details,
                 "cache_purged": cache_purged,
+                "temp_files_removed": temp_files_removed,
             }
