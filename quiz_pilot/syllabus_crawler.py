@@ -35,25 +35,15 @@ class SyllabusCrawler:
         current_url = getattr(self.page, "url", "")
 
         if target_url not in current_url:
-            try:
-                await self.page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
-            except Exception:
-                try:
-                    await self.page.evaluate("(u) => window.location.href = u", target_url)
-                    await self.page.wait_for_load_state("domcontentloaded", timeout=10000)
-                except Exception:
-                    pass
+            await self.page.evaluate("(u) => window.location.href = u", target_url)
 
-        # Wait reactively for assignments table or links to render
+        # Wait reactively for assignments table to render without blind sleeps
         try:
-            await self.page.wait_for_selector("a[href*='/assignment-submission/'], a[href*='/exam/'], a[href*='/quiz/'], [class*='css-1qd65r'], div[role='row'], table, div[role='table'], [data-testid='grade-item']", timeout=15000)
+            await self.page.wait_for_selector("[class*='css-1qd65r'], div[role='row'], table, div[role='table'], [data-testid='grade-item']", timeout=6000)
         except Exception:
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(1.0)
 
-        items = []
-        for _attempt in range(3):
-            try:
-                items = await self.page.evaluate('''() => {
+        items = await self.page.evaluate('''() => {
             const results = [];
             const rows = Array.from(document.querySelectorAll('tr, div[role="row"], div[data-testid*="assignment"]'));
             
@@ -69,11 +59,7 @@ class SyllabusCrawler:
                 const href = linkEl ? linkEl.href : '';
                 
                 let itemType = 'quiz';
-                if (/programming/i.test(href)) {
-                    itemType = 'programming';
-                } else if (/assignment-submission/i.test(href)) {
-                    itemType = 'quiz';
-                } else if (/programming/i.test(text)) {
+                if (/programming/i.test(text) || /programming/i.test(href)) {
                     itemType = 'programming';
                 } else if (/peer/i.test(text) || /peer/i.test(href) || /feedback/i.test(href)) {
                     itemType = 'peer';
@@ -82,12 +68,16 @@ class SyllabusCrawler:
                 }
                 
                 let status = 'not_attempted';
-                const lower = text.toLowerCase();
-                if (lower.includes('passed') || lower.includes('success') || /\\b\\d+\\/\\d+\\s+reviewed\\b/.test(lower) || lower.includes('complete')) {
+                if (/passed/i.test(text) || /success/i.test(text) || /100%/i.test(text)) {
                     status = 'passed';
-                } else if (lower.includes('submitted')) {
+                } else if (/submitted/i.test(text)) {
                     status = 'submitted';
                 }
+                // Locked items (Coursera gates them behind a prerequisite)
+                // wait for a later pass; they never take a pool slot.
+                let locked = /locked/i.test(text);
+                const lockEl = r.querySelector('[aria-label*="lock" i], [data-testid*="lock" i]');
+                if (lockEl) locked = true;
                 
                 let weight = '';
                 const weightMatch = text.match(/(\\d+)%/);
@@ -100,6 +90,7 @@ class SyllabusCrawler:
                         title: title,
                         type: itemType,
                         status: status,
+                        locked: locked,
                         weight: weight,
                         url: href,
                         raw_text: text.replace(/\\s+/g, ' ').trim()
@@ -108,16 +99,6 @@ class SyllabusCrawler:
             });
             return results;
         }''')
-                break
-            except Exception as e:
-                if "destroyed" in str(e).lower() or "navigation" in str(e).lower():
-                    await asyncio.sleep(1.5)
-                    try:
-                        await self.page.wait_for_load_state("domcontentloaded", timeout=8000)
-                    except Exception:
-                        pass
-                else:
-                    raise
 
         # Deduplicate items by title
         deduped = []
@@ -155,24 +136,14 @@ class SyllabusCrawler:
 
         current_url = getattr(self.page, "url", "")
         if target_url not in current_url:
-            try:
-                await self.page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
-            except Exception:
-                try:
-                    await self.page.evaluate("(u) => window.location.href = u", target_url)
-                    await self.page.wait_for_load_state("domcontentloaded", timeout=10000)
-                except Exception:
-                    pass
+            await self.page.evaluate("(u) => window.location.href = u", target_url)
 
         try:
             await self.page.wait_for_selector("a[href*=\"/learn/\"], h3", timeout=6000)
         except Exception:
             await asyncio.sleep(1.0)
 
-        courses = []
-        for _attempt in range(3):
-            try:
-                courses = await self.page.evaluate('''() => {
+        courses = await self.page.evaluate('''() => {
             const courseLinks = Array.from(document.querySelectorAll('a[href*="/learn/"]'));
             const results = [];
             const seen = new Set();
@@ -196,14 +167,4 @@ class SyllabusCrawler:
             });
             return results;
         }''')
-                break
-            except Exception as e:
-                if "destroyed" in str(e).lower() or "navigation" in str(e).lower():
-                    await asyncio.sleep(1.5)
-                    try:
-                        await self.page.wait_for_load_state("domcontentloaded", timeout=8000)
-                    except Exception:
-                        pass
-                else:
-                    raise
         return courses

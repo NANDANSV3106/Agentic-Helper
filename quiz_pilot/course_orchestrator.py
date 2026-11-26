@@ -421,91 +421,106 @@ class CourseOrchestrator:
         items,
         direct_api=None,
     ):
-        """Solve a flat ordered list of items with ONE shared worker pool.
+        """Solve a flat list of items with ONE shared worker pool.
 
-        Four-tab-max policy (user default): at most max_concurrency
-        worker tabs, queue-fed in list order, so a short list runs all
-        together and a long list keeps every tab busy until the queue
-        drains. Failed quizzes are re-attempted until they pass (the
-        same rounds as before); passed quizzes are never retaken.
+        Continuous-flow policy (user default, 2026-11-26): at most
+        max_concurrency worker tabs, queue-fed - a freed tab pulls
+        the next item immediately, any course, any order. No item
+        waits for another to finish, and no item waits its turn in
+        a fixed order: order applies ONLY to items Coursera locks
+        behind a prerequisite, and those never enter the queue at
+        all (the caller holds them for a later pass). Failed quizzes
+        are re-attempted until they pass, and the retries run through
+        the SAME pool - a retry is just another batch, never a
+        one-by-one wait on the main page. Passed quizzes are never
+        retaken.
         """
-        results = []
-        # 2. Multi-Tab Parallel Execution across pending assignments / modules
+        worker_pages = [page]
         num_workers = min(self.max_concurrency, len(items))
-        if num_workers <= 1:
-            for item in items:
-                res = await self._solve_item_on_page(page, item, direct_api=direct_api)
-                results.append(res)
-        else:
-            worker_pages = [page]
-            for _ in range(num_workers - 1):
-                p_new = await context.new_page()
-                worker_pages.append(p_new)
+        for _ in range(max(0, num_workers - 1)):
+            worker_pages.append(await context.new_page())
 
+        async def run_batch(batch_items):
+            """One pool pass over batch_items: every worker pulls the
+            next item the moment its tab frees."""
+            if not batch_items:
+                return []
+            if len(worker_pages) <= 1:
+                return [
+                    await self._solve_item_on_page(worker_pages[0], it, direct_api=direct_api)
+                    for it in batch_items
+                ]
             queue = asyncio.Queue()
-            for it in items:
+            for it in batch_items:
                 await queue.put(it)
 
-            async def worker_loop(w_page, w_id):
+            async def worker_loop(w_page):
                 w_res = []
                 while True:
                     try:
                         it = queue.get_nowait()
                     except asyncio.QueueEmpty:
                         break
-                    res = await self._solve_item_on_page(w_page, it, direct_api=direct_api)
-                    w_res.append(res)
+                    w_res.append(await self._solve_item_on_page(w_page, it, direct_api=direct_api))
                     queue.task_done()
                 return w_res
 
-            tasks = [worker_loop(w_page, idx) for idx, w_page in enumerate(worker_pages)]
-            worker_outputs = await asyncio.gather(*tasks, return_exceptions=False)
-            for out in worker_outputs:
-                results.extend(out)
+            worker_outputs = await asyncio.gather(
+                *[worker_loop(wp) for wp in worker_pages], return_exceptions=False
+            )
+            out = []
+            for o in worker_outputs:
+                out.extend(o)
+            return out
 
-            # Close helper tabs (leave the main page open)
+        try:
+            results = await run_batch(items)
+
+            # FAIL-RETRY-UNTIL-PASS (user policy): a FAILED quiz blocks the
+            # certificate, so failed quizzes are re-attempted - each round
+            # with the latest feedback in memory (correct answers locked,
+            # wrong options eliminated, failed questions re-solved) - UNTIL
+            # THEY PASS. The retries run through the same pool, so a freed
+            # tab picks up a retry instead of every retry waiting its turn
+            # on the main page. Passed quizzes are final, never retaken to
+            # improve a score. The 9 rounds are only an infinite-loop guard;
+            # a quiz whose answers run out (gate) or that errors drops out
+            # of the loop and is reported with its real attempt count.
+            for _round in range(9):
+                _failed = [
+                    r for r in results
+                    if r.get("status") in ("submitted", "submitted_direct_api")
+                    and r.get("passed") is False
+                ]
+                if not _failed:
+                    break
+                _by_title = {r.get("title"): r for r in results}
+                _retry_items = []
+                for _fr in _failed:
+                    _item = next((it for it in items if it.get("title") == _fr.get("title") and it.get("url") == _fr.get("url")), None)
+                    if _item is not None:
+                        _retry_items.append(_item)
+                if not _retry_items:
+                    break
+                try:
+                    _retry_results = await run_batch(_retry_items)
+                except Exception:
+                    break  # retry error: keep last real outcomes, report honestly
+                for _rr in _retry_results:
+                    _rr["retry_after_fail"] = True
+                    _by_title[_rr.get("title")] = _rr
+                results = list(_by_title.values())
+            return results
+        finally:
+            # Close helper tabs (leave the main page open). NOTE: no
+            # purge_all() here - other runs may share the same cache
+            # directory. Cleanup is explicit (CLI clean), per-quiz, or
+            # per verified-complete course only.
             for w_page in worker_pages[1:]:
                 try:
                     await w_page.close()
                 except Exception:
                     pass
-
-        # NOTE: no purge_all() here - other runs may share the same cache
-        # directory. Cleanup is explicit (CLI clean) or per-quiz.
-
-        # FAIL-RETRY-UNTIL-PASS (user policy): a FAILED quiz blocks the
-        # certificate, so failed quizzes are re-attempted - each round
-        # with the latest feedback in memory (correct answers locked,
-        # wrong options eliminated, failed questions re-solved) - UNTIL
-        # THEY PASS. Passed quizzes are final, never retaken to improve
-        # a score. The 9 rounds are only an infinite-loop guard; a quiz
-        # whose answers run out (gate) or that errors drops out of the
-        # loop and is reported with its real attempt count.
-        for _round in range(9):
-            _failed = [
-                r for r in results
-                if r.get("status") in ("submitted", "submitted_direct_api")
-                and r.get("passed") is False
-            ]
-            if not _failed:
-                break
-            _by_title = {r.get("title"): r for r in results}
-            _progress = False
-            for _fr in _failed:
-                _item = next((it for it in items if it.get("title") == _fr.get("title") and it.get("url") == _fr.get("url")), None)
-                if _item is None:
-                    continue
-                try:
-                    _retry_res = await self._solve_item_on_page(page, _item, direct_api=direct_api)
-                except Exception:
-                    continue
-                _retry_res["retry_after_fail"] = True
-                _by_title[_fr.get("title")] = _retry_res
-                _progress = True
-            results = list(_by_title.values())
-            if not _progress:
-                break
-        return results
 
     def _purge_verified_course_cache(self, course_slug, verified):
         """Purge one course's assignment cache after the course verifies
@@ -670,11 +685,19 @@ class CourseOrchestrator:
             prev_remaining = None
             while remaining and passes < 3:
                 passes += 1
+                locked_held = 0
                 queued = []
                 for c_info in remaining:
                     plan = await crawler.crawl_course_assignments(c_info["url"])
                     slug = plan.get("course_slug") or ""
                     for it in plan.get("execution_plan", []):
+                        if it.get("locked"):
+                            # Order only if locked: a locked item waits
+                            # for a later pass, after its prerequisite
+                            # passes and the crawl shows it unlocked.
+                            # It never takes a pool slot ahead of free work.
+                            locked_held += 1
+                            continue
                         title = it.get("title", "")
                         if slug and not title.endswith(f"[{slug}]"):
                             it["title"] = f"{title} [{slug}]"
@@ -685,6 +708,7 @@ class CourseOrchestrator:
                     results = await self._solve_items_with_pool(context, page, queued, direct_api)
                     all_details.append({
                         "pass": passes,
+                        "locked_held": locked_held,
                         "courses_attempted": [c.get("title") for c in remaining],
                         "items": results,
                     })
