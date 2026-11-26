@@ -116,6 +116,7 @@ Inside each parallel worker tab:
 
 3. **Pass & Zero-Artifact Purge**:
    - When passed ($\ge 80\%$ or green pass banner), purge ONLY this quiz's cache entries: run `FastAttemptManager().purge_cache(quiz_id)` with this quiz's id. NEVER run `purge_all()` - it wipes every quiz's memory and all Host-Packet state (`.assessment_cache/packets/`). A full wipe is manual-only via `agentic-helper clean`, only when the user asks.
+   - Course Completion Cleanup (course-only): when a whole course verifies complete (empty execution plan on a fresh crawl), run `FastAttemptManager().purge_course_cache(course_slug)` for THAT course only - its attempt files and packet state go, while `quiz_analysis.md`, telemetry, screenshots and every other course stay; for a course that finished before this fix, run `agentic-helper clean-course <slug>` by hand. Never purge a course that has not verified complete - a failed quiz still needs its cache for the retry.
    - Never leave any `solve_*.py`, JSON dumps, or temporary files on disk.
 
 4. **Mandatory Failure Memory & Option Elimination (`quiz_analysis.md`)**:

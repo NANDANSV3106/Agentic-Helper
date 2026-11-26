@@ -566,19 +566,8 @@ def ensure_browser(url: Optional[str] = None, port: int = CDP_DEFAULT_PORT) -> b
     if is_browser_running(port):
         if url:
             open_url_in_running_browser(url, port)
-        if bring_browser_to_front(port):
-            return True
-        # The browser is alive but its window cannot be surfaced
-        # (cloaked on another virtual desktop, or windowless). Close
-        # this instance and relaunch: a fresh Chrome always opens its
-        # window on the current desktop, in front, with the same
-        # persistent profile (login preserved). Only done at run
-        # start, before any work is in progress.
-        if _close_browser_via_cdp(port):
-            ok, msg = launch_browser(url=url, port=port)
-            print(msg)
-            return ok
-        return True  # could not close it - an invisible working browser beats none
+        bring_browser_to_front(port)
+        return True
     ok, msg = launch_browser(url=url, port=port)
     print(msg)
     return ok

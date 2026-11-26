@@ -293,6 +293,27 @@ def cmd_clean(args):
     console.print("[bold green]✓ Zero-Artifact Cleanup Complete: All temporary cache, submissions, and screenshots wiped![/bold green]")
 
 
+def cmd_clean_course(args):
+    """Purges ONE course's assignment cache (2026-11-25): the attempt
+    files and Host-Packet state of quizzes titled '... [course-slug]'.
+    quiz_analysis.md, telemetry, screenshots and every other course
+    are left alone. For a course that already completed before this
+    fix - its leftover packet state is still sitting in the cache."""
+    from quiz_pilot.attempt_protector import FastAttemptManager
+    attempt_mgr = FastAttemptManager()
+    result = attempt_mgr.purge_course_cache(args.course_slug)
+    if result.get("error"):
+        console.print(f"[red]Not purged: {result['error']} (slug: {args.course_slug!r})[/red]")
+        return
+    console.print(
+        f"[bold green]✓ Course cache purged for [{result['course_slug']}]:[/bold green] "
+        f"{result['attempt_files']} attempt file(s), "
+        f"{result['packet_files']} packet file(s), "
+        f"{result['memory_buckets']} memory bucket(s). "
+        f"quiz_analysis.md, telemetry, screenshots and other courses untouched."
+    )
+
+
 def cmd_stats(args):
     """Prints the telemetry scoreboard: tool calls, latency, estimated
     tokens, and the packet memory hit rate (Phase 1 measurement)."""
@@ -525,6 +546,11 @@ def main():
     # clean
     p_clean = subparsers.add_parser("clean", help="Purge all temporary assessment cache, logs, and screenshots")
     p_clean.set_defaults(func=cmd_clean)
+
+    # clean-course
+    p_ccourse = subparsers.add_parser("clean-course", help="Purge one completed course's assignment cache only (attempt files + packet state for that course slug)")
+    p_ccourse.add_argument("course_slug", help="Course slug, e.g. cloud-computing-concepts-part-1 (the [slug] in quiz titles)")
+    p_ccourse.set_defaults(func=cmd_clean_course)
 
     # stats
     p_stats = subparsers.add_parser("stats", help="Show telemetry: tool calls, latency, estimated tokens, packet memory hit rate")

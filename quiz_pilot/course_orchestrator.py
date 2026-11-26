@@ -507,6 +507,19 @@ class CourseOrchestrator:
                 break
         return results
 
+    def _purge_verified_course_cache(self, course_slug, verified):
+        """Purge one course's assignment cache after the course verifies
+        complete (2026-11-25). Returns the purge counts dict, or None
+        when not verified, no slug, or the purge failed - the cache is
+        kept in that case, never guessed at. A failed/locked quiz still
+        needs its cache for the retry."""
+        if not verified or not course_slug:
+            return None
+        try:
+            return self.attempt_mgr.purge_course_cache(course_slug)
+        except Exception:
+            return None
+
     async def auto_complete_course(
         self,
         course_url: str,
@@ -534,7 +547,12 @@ class CourseOrchestrator:
                     "status": "already_completed",
                     "course": plan.get("course_slug"),
                     "completed_items": plan.get("completed_count"),
-                    "pending_items": 0
+                    "pending_items": 0,
+                    # No pending items: the course already verifies
+                    # complete, so its leftover cache can go now.
+                    "cache_purged": self._purge_verified_course_cache(
+                        plan.get("course_slug"), True
+                    ),
                 }
 
             results = []
@@ -545,13 +563,41 @@ class CourseOrchestrator:
                 except Exception:
                     direct_api = None
 
+            # Qualify titles with the course slug ('Title [slug]') so
+            # the course-completion purge (purge_course_cache) can match
+            # this course's attempt files - same convention as the
+            # specialization path. Without it the purge matches nothing
+            # and the cache silently stays (2026-11-26).
+            _slug = plan.get("course_slug") or ""
+            for it in pending_items:
+                _t = it.get("title", "")
+                if _slug and not _t.endswith(f"[{_slug}]"):
+                    it["title"] = f"{_t} [{_slug}]"
+
             results = await self._solve_items_with_pool(context, page, pending_items, direct_api)
 
+            # Course-completion cache purge (2026-11-25): only after a
+            # fresh crawl verifies nothing is pending. A failed/locked
+            # quiz still needs its cache for the retry, so an unverified
+            # finish keeps the cache and reports incomplete honestly.
+            verified = None  # True: verified / False: still pending / None: crawl failed
+            pending_after = None
+            try:
+                _verify = await crawler.crawl_course_assignments(course_url)
+                pending_after = len(_verify.get("execution_plan", []))
+                verified = pending_after == 0
+            except Exception:
+                verified = None
             return {
-                "status": "completed",
+                "status": "completed" if verified is not False else "incomplete",
                 "course": plan.get("course_slug"),
                 "total_processed": len(results),
-                "items": results
+                "items": results,
+                "verified_complete": verified,
+                "pending_after_solve": pending_after,
+                "cache_purged": self._purge_verified_course_cache(
+                    plan.get("course_slug"), verified is True
+                ),
             }
 
     async def auto_complete_specialization(
@@ -597,10 +643,19 @@ class CourseOrchestrator:
 
             async def verify_course(c_info):
                 plan = await verify_crawler.crawl_course_assignments(c_info["url"])
-                return len(plan.get("execution_plan", [])) == 0
+                return (
+                    len(plan.get("execution_plan", [])) == 0,
+                    plan.get("course_slug") or "",
+                )
+
+            # Slugs of courses that verified complete, keyed by course URL,
+            # so their cache can be purged at the end (course-only, never
+            # the whole cache - other courses may still be in progress).
+            verified_slugs = {}
 
             # NOTE: no purge_all() here - other runs may share the same cache
-            # directory. Cleanup is explicit or per-quiz only.
+            # directory. Cleanup is explicit, per-quiz, or per verified-
+            # complete course only (purge_course_cache at the end).
             #
             # ONE global queue per pass, course-major order: every remaining
             # course's pending items are gathered in course order, then a
@@ -636,9 +691,11 @@ class CourseOrchestrator:
                 still = []
                 for c_info in remaining:
                     try:
-                        done = await verify_course(c_info)
+                        done, slug = await verify_course(c_info)
                     except Exception:
-                        done = False
+                        done, slug = False, ""
+                    if done and slug:
+                        verified_slugs[c_info.get("url")] = slug
                     if not done:
                         still.append(c_info)
                 if prev_remaining is not None and len(still) >= prev_remaining:
@@ -648,6 +705,12 @@ class CourseOrchestrator:
                 remaining = still
 
             completed = [c for c in target_courses if c not in remaining]
+            cache_purged = {}
+            for c in completed:
+                slug = verified_slugs.get(c.get("url"))
+                purged = self._purge_verified_course_cache(slug, True)
+                if purged is not None:
+                    cache_purged[slug] = purged
             return {
                 "specialization": spec_url,
                 "status": "completed" if not remaining else "incomplete",
@@ -658,5 +721,6 @@ class CourseOrchestrator:
                     for c in remaining
                 ],
                 "passes": passes,
-                "details": all_details
+                "details": all_details,
+                "cache_purged": cache_purged,
             }

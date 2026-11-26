@@ -733,3 +733,67 @@ class FastAttemptManager:
         except Exception:
             pass
 
+
+    @_serialized
+    def purge_course_cache(self, course_slug=None):
+        """Delete ONLY one course's assignment cache after that course
+        verifies complete (2026-11-25, user request).
+
+        What it deletes, all matched by the qualified title suffix
+        ``[course-slug]`` that quiz titles carry:
+        - ``{quiz_id}_attempt_N.json/.md`` and ``{quiz_id}_analysis.md``
+          files for quizzes of this course only;
+        - Host-Packet state files in ``packets/`` whose stored
+          ``quiz_id`` belongs to this course;
+        - this course's buckets from the in-memory ``quiz_memory``.
+
+        What it NEVER touches: ``quiz_analysis.md`` (the shared verified
+        record), ``telemetry/``, ``screenshots/`` (not attributable to
+        one course by filename), and every other course's files.
+        Callers must verify the course is complete (empty execution
+        plan) BEFORE calling this - a failed/locked quiz still needs
+        its cache for the retry. Returns a counts dict; an invalid
+        slug deletes nothing.
+        """
+        slug = (course_slug or "").strip().strip("[]").strip()
+        result = {
+            "course_slug": slug,
+            "attempt_files": 0,
+            "packet_files": 0,
+            "memory_buckets": 0,
+        }
+        if not slug or "/" in slug or "\\" in slug or slug in (".", ".."):
+            result["error"] = "invalid course slug"
+            return result
+        marker = f"[{slug}]"
+        if os.path.isdir(self.base_cache_dir):
+            for fname in os.listdir(self.base_cache_dir):
+                if (f"{marker}_attempt_" in fname or f"{marker}_analysis" in fname) and (
+                    fname.endswith(".json") or fname.endswith(".md")
+                ):
+                    try:
+                        os.remove(os.path.join(self.base_cache_dir, fname))
+                        result["attempt_files"] += 1
+                    except OSError:
+                        pass
+            packets_dir = os.path.join(self.base_cache_dir, "packets")
+            if os.path.isdir(packets_dir):
+                for fname in os.listdir(packets_dir):
+                    if not fname.endswith(".json"):
+                        continue
+                    path = os.path.join(packets_dir, fname)
+                    try:
+                        with open(path, "r", encoding="utf-8") as f:
+                            state = json.load(f)
+                    except (OSError, ValueError):
+                        continue  # unreadable state: leave it, never guess
+                    if isinstance(state, dict) and str(state.get("quiz_id", "")).endswith(marker):
+                        try:
+                            os.remove(path)
+                            result["packet_files"] += 1
+                        except OSError:
+                            pass
+        for quiz_id in [k for k in self.quiz_memory if str(k).endswith(marker)]:
+            del self.quiz_memory[quiz_id]
+            result["memory_buckets"] += 1
+        return result

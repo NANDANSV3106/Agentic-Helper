@@ -44,6 +44,7 @@ Whenever a quiz attempt fails or scores $< 100\%$, you **MUST** execute the foll
 ### 4. 📸 Isolated Screenshots & Cleanup
 - All screenshots must strictly live in `.assessment_cache/screenshots/`.
 - Once a quiz passes, clean ONLY that quiz's cache entries via `FastAttemptManager().purge_cache(quiz_id)`. NEVER `purge_all()` - it wipes every quiz's memory and all Host-Packet state (`.assessment_cache/packets/`); a full wipe is manual-only via `agentic-helper clean`, only when the user asks.
+- **Course Completion Cleanup**: when a whole course verifies complete (empty execution plan on a fresh crawl), run `FastAttemptManager().purge_course_cache(course_slug)` for THAT course only - its attempt files and packet state go, while `quiz_analysis.md`, telemetry, screenshots and every other course stay; for a course that finished before this fix, run `agentic-helper clean-course <slug>` by hand. Never purge a course that has not verified complete - a failed quiz still needs its cache for the retry.
 
 ### 5. ⚡ Direct REST API Acceleration with Safe DOM Fallback
 - Attempt Direct REST API solving first; poll grade feedback via `get_grade_feedback(submission_id)` and sync to `quiz_analysis.md`.

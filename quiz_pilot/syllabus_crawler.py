@@ -38,7 +38,11 @@ class SyllabusCrawler:
             try:
                 await self.page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
             except Exception:
-                await self.page.evaluate("(u) => window.location.href = u", target_url)
+                try:
+                    await self.page.evaluate("(u) => window.location.href = u", target_url)
+                    await self.page.wait_for_load_state("domcontentloaded", timeout=10000)
+                except Exception:
+                    pass
 
         # Wait reactively for assignments table or links to render
         try:
@@ -46,7 +50,10 @@ class SyllabusCrawler:
         except Exception:
             await asyncio.sleep(2.0)
 
-        items = await self.page.evaluate('''() => {
+        items = []
+        for _attempt in range(3):
+            try:
+                items = await self.page.evaluate('''() => {
             const results = [];
             const rows = Array.from(document.querySelectorAll('tr, div[role="row"], div[data-testid*="assignment"]'));
             
@@ -76,7 +83,7 @@ class SyllabusCrawler:
                 
                 let status = 'not_attempted';
                 const lower = text.toLowerCase();
-                if (lower.includes('passed') || lower.includes('success')) {
+                if (lower.includes('passed') || lower.includes('success') || /\\b\\d+\\/\\d+\\s+reviewed\\b/.test(lower) || lower.includes('complete')) {
                     status = 'passed';
                 } else if (lower.includes('submitted')) {
                     status = 'submitted';
@@ -101,6 +108,16 @@ class SyllabusCrawler:
             });
             return results;
         }''')
+                break
+            except Exception as e:
+                if "destroyed" in str(e).lower() or "navigation" in str(e).lower():
+                    await asyncio.sleep(1.5)
+                    try:
+                        await self.page.wait_for_load_state("domcontentloaded", timeout=8000)
+                    except Exception:
+                        pass
+                else:
+                    raise
 
         # Deduplicate items by title
         deduped = []
@@ -141,14 +158,21 @@ class SyllabusCrawler:
             try:
                 await self.page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
             except Exception:
-                await self.page.evaluate("(u) => window.location.href = u", target_url)
+                try:
+                    await self.page.evaluate("(u) => window.location.href = u", target_url)
+                    await self.page.wait_for_load_state("domcontentloaded", timeout=10000)
+                except Exception:
+                    pass
 
         try:
             await self.page.wait_for_selector("a[href*=\"/learn/\"], h3", timeout=6000)
         except Exception:
             await asyncio.sleep(1.0)
 
-        courses = await self.page.evaluate('''() => {
+        courses = []
+        for _attempt in range(3):
+            try:
+                courses = await self.page.evaluate('''() => {
             const courseLinks = Array.from(document.querySelectorAll('a[href*="/learn/"]'));
             const results = [];
             const seen = new Set();
@@ -172,4 +196,14 @@ class SyllabusCrawler:
             });
             return results;
         }''')
+                break
+            except Exception as e:
+                if "destroyed" in str(e).lower() or "navigation" in str(e).lower():
+                    await asyncio.sleep(1.5)
+                    try:
+                        await self.page.wait_for_load_state("domcontentloaded", timeout=8000)
+                    except Exception:
+                        pass
+                else:
+                    raise
         return courses

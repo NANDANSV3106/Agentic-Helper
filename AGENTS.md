@@ -126,6 +126,7 @@ Whenever a quiz attempt fails or scores $< 100\%$, peer agents **MUST** execute 
   FastAttemptManager().purge_cache(quiz_id)  # this quiz's id only
   ```
 * **NEVER** run `FastAttemptManager().purge_all()` or `agentic-helper clean` on your own: a full wipe erases every quiz's memory and all Host-Packet state (`.assessment_cache/packets/`), including other quizzes in the same specialization. Full cleanup is manual-only, run when the user asks for it.
+* **Course Completion Cleanup (course-only)**: When a whole course verifies complete (empty execution plan on a fresh crawl), the orchestrator runs `FastAttemptManager().purge_course_cache(course_slug)` for THAT course only - its attempt files and packet state go, while `quiz_analysis.md`, telemetry, screenshots and every other course stay. For a course that finished before this fix, run `agentic-helper clean-course <slug>` by hand. Never purge a course that has not verified complete - a failed quiz still needs its cache for the retry.
 * Leaving behind any scratch scripts or dumped JSONs you created is strictly prohibited - delete your own scratch files; never wipe the shared cache.
 
 ### Rule 4: Direct REST API Acceleration with Safe DOM Fallback

@@ -328,6 +328,7 @@ causal = sim.simulate_causal(
 2. **Retry-Until-Pass**: A FAILED quiz is unfinished work. The agent re-attempts immediately in the same run — correct answers locked, wrong options eliminated, wrong questions re-solved — until it passes, Coursera locks attempts, or the 10-attempt cap is reached.
 3. **Zero-Compute Diff Caching**: On retries, verified correct answers are locked in with no extra compute; only missed questions are reworked.
 4. **Per-Quiz Purge Only**: When a quiz passes, ONLY that quiz's cache entries are purged (`purge_cache(quiz_id)`), preserving every other quiz's memory and all Host-Packet state. NEVER `purge_all()` — a full wipe is manual-only via `agentic-helper clean`, only when the user asks.
+5. **Course Completion Purge (course-only)**: When a whole course verifies complete (empty execution plan on a fresh crawl), ONLY that course's assignment cache is deleted (`purge_course_cache(course_slug)` — its attempt files and packet state). `quiz_analysis.md`, telemetry, screenshots and every other course stay. For a course that finished before this fix, run `agentic-helper clean-course <slug>` by hand. A course that has not verified complete is never purged — a failed quiz still needs its cache for the retry.
 
 ---
 
@@ -344,6 +345,7 @@ causal = sim.simulate_causal(
 | `complete-reviews` | `agentic-helper complete-reviews [--count N]` | Fulfills required peer evaluations with rubrics. |
 | `stats` | `agentic-helper stats [--json]` | Shows the telemetry scoreboard. |
 | `clean` | `agentic-helper clean` | Wipes temporary `.assessment_cache/`, submissions, and screenshots (manual-only). |
+| `clean-course` | `agentic-helper clean-course <slug>` | Purges one completed course's assignment cache only (attempt files + packet state for that course slug). |
 | `status` | `agentic-helper status` | Checks CDP connection status to system browser. |
 
 ---

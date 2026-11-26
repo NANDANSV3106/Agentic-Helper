@@ -10,7 +10,7 @@ echo.
 REM Persistent profile: NOT %TEMP% (Windows cleanup wipes TEMP and the
 REM saved Coursera login with it). This folder survives reboots.
 set USER_DIR=%LOCALAPPDATA%\AgenticHelper\browser-profile
-set TARGET_URL=https://www.coursera.org
+set TARGET_URL=https://www.coursera.org/programs/be-in-aiml-sk2ib/specializations/cloud-computing
 if not "%~1"=="" set TARGET_URL=%~1
 
 set BROWSER_EXE=
