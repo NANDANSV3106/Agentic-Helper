@@ -39,6 +39,7 @@ TOOLCHAIN_SHA256 = "cd140e153bf303703f9dce27a4b7d0a8dcb2a41c39b7fffa477a12a8bd04
 TOOLCHAIN_SIZE = 265050288  # bytes, per the GitHub release API
 TOOLCHAIN_SUBDIR = "mingw64"
 ARCHIVE_NAME = "winlibs-mingw.zip"
+TOOLCHAIN_MAX_EXTRACTED_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB cap: one clean copy is ~922 MB
 
 _BIN_CANDIDATES = ("g++.exe", "g++")
 
@@ -84,6 +85,29 @@ def compiler_status(
     return {"found": False, "path": None, "source": "none"}
 
 
+def _dir_size_bytes(path: Path) -> int:
+    """Total bytes of all files under `path` (0 when missing)."""
+    if not path.is_dir():
+        return 0
+    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+
+def toolchain_size_bytes(tools_dir: Optional[Path] = None) -> int:
+    """Current size of the local toolchain folder in bytes."""
+    return _dir_size_bytes(tools_dir or default_tools_dir())
+
+
+def remove_toolchain(tools_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Delete the local toolchain folder; it re-downloads once on the
+    next compile. Returns {"removed", "freed_bytes"}."""
+    tools_dir = tools_dir or default_tools_dir()
+    freed = _dir_size_bytes(tools_dir)
+    if not tools_dir.is_dir():
+        return {"removed": False, "freed_bytes": 0}
+    shutil.rmtree(tools_dir, ignore_errors=True)
+    return {"removed": True, "freed_bytes": freed}
+
+
 def _download_verified(url: str, dest: Path, expected_sha256: str, expected_size: int) -> None:
     """Stream `url` to `dest`, verifying size + SHA-256 as it lands."""
     hasher = hashlib.sha256()
@@ -117,6 +141,7 @@ def bootstrap_toolchain(
     _download: Optional[Callable[..., None]] = None,
     _extract: Optional[Callable[[Path, Path], None]] = None,
     _which: Callable[[str], Optional[str]] = shutil.which,
+    max_bytes: int = TOOLCHAIN_MAX_EXTRACTED_BYTES,
 ) -> Dict[str, Any]:
     """Ensure a local portable toolchain exists; download it if needed.
 
@@ -134,6 +159,16 @@ def bootstrap_toolchain(
                 "bin_dir": (str(bin_dir) if status["source"] == "local"
                             else str(Path(status["path"]).parent)),
                 "compiler": status["path"], "already_present": True}
+    # A local tree exists but no compiler was found in it: it is a
+    # partial/corrupt leftover (e.g. an interrupted extract). Remove
+    # it first so the retry starts clean instead of layering on top
+    # of the broken tree (2026-11-27: a 15.5 GB .tools on the user's
+    # PC - one clean copy is ~922 MB).
+    cleaned_partial = False
+    _stale = tools_dir / TOOLCHAIN_SUBDIR
+    if _stale.is_dir():
+        shutil.rmtree(_stale, ignore_errors=True)
+        cleaned_partial = True
     tools_dir.mkdir(parents=True, exist_ok=True)
     archive = tools_dir / ARCHIVE_NAME
     download = _download or _download_verified
@@ -152,10 +187,18 @@ def bootstrap_toolchain(
             archive.unlink(missing_ok=True)
         except OSError:
             pass
+    total = _dir_size_bytes(tools_dir)
+    if total > max_bytes:
+        # Refuse to leave a bloated folder behind: remove it and say
+        # so honestly instead of silently keeping gigabytes of junk.
+        shutil.rmtree(tools_dir, ignore_errors=True)
+        return {"ok": False,
+                "error": f"toolchain extracted too large: {total} bytes (cap {max_bytes}) - removed, retry the compile"}
     for name in _BIN_CANDIDATES:
         candidate = bin_dir / name
         if candidate.is_file():
             return {"ok": True, "bin_dir": str(bin_dir), "compiler": str(candidate),
-                    "already_present": False}
+                    "already_present": False, "cleaned_partial": cleaned_partial,
+                    "size_bytes": total}
     return {"ok": False,
             "error": "toolchain extracted but no g++ found under mingw64/bin"}

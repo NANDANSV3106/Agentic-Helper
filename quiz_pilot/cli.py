@@ -314,6 +314,18 @@ def cmd_clean_course(args):
     )
 
 
+def cmd_clean_toolchain(args):
+    """Deletes the portable compiler folder .tools (2026-11-27): it
+    re-downloads once on the next C++ compile. Use when .tools has
+    grown past ~2 GB - one clean copy is ~922 MB."""
+    from quiz_pilot.toolchain import remove_toolchain
+    result = remove_toolchain()
+    if result["removed"]:
+        console.print(f"[bold green]✓ Toolchain removed: freed {result['freed_bytes'] / 1024 / 1024:.0f} MB. It re-downloads once on the next C++ compile.[/bold green]")
+    else:
+        console.print("[yellow]No .tools folder found - nothing to remove.[/yellow]")
+
+
 def cmd_stats(args):
     """Prints the telemetry scoreboard: tool calls, latency, estimated
     tokens, and the packet memory hit rate (Phase 1 measurement)."""
@@ -551,6 +563,10 @@ def main():
     p_ccourse = subparsers.add_parser("clean-course", help="Purge one completed course's assignment cache only (attempt files + packet state for that course slug)")
     p_ccourse.add_argument("course_slug", help="Course slug, e.g. cloud-computing-concepts-part-1 (the [slug] in quiz titles)")
     p_ccourse.set_defaults(func=cmd_clean_course)
+
+    # clean-toolchain
+    p_ctool = subparsers.add_parser("clean-toolchain", help="Delete the portable compiler folder .tools (it re-downloads once on the next C++ compile); use when .tools has grown past ~2 GB")
+    p_ctool.set_defaults(func=cmd_clean_toolchain)
 
     # stats
     p_stats = subparsers.add_parser("stats", help="Show telemetry: tool calls, latency, estimated tokens, packet memory hit rate")

@@ -137,3 +137,58 @@ def test_pinned_toolchain_constants_are_well_formed():
     assert len(toolchain.TOOLCHAIN_SHA256) == 64
     int(toolchain.TOOLCHAIN_SHA256, 16)
     assert toolchain.TOOLCHAIN_SIZE > 100_000_000
+
+
+# ---------- size guard (2026-11-27) ----------
+
+def test_bootstrap_removes_partial_tree_before_redownload(tmp_path):
+    """A local tree with no compiler is a partial leftover: the retry
+    removes it first instead of layering on top of it."""
+    stale = tmp_path / "mingw64"
+    (stale / "bin").mkdir(parents=True)
+    (stale / "junk.txt").write_bytes(b"partial")
+
+    def fake_download(url, dest, sha, size):
+        dest.write_bytes(b"")
+
+    def fake_extract(archive, dest):
+        bin_dir = dest / "mingw64" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        (bin_dir / "g++.exe").write_bytes(b"fake")
+
+    result = toolchain.bootstrap_toolchain(
+        tools_dir=tmp_path, _download=fake_download, _extract=fake_extract,
+        _which=lambda n: None)
+    assert result["ok"] is True
+    assert result["cleaned_partial"] is True
+    assert not (stale / "junk.txt").exists()
+
+
+def test_bootstrap_refuses_oversized_extraction(tmp_path):
+    """An extraction over the size cap is removed and reported, never
+    left behind as a 15 GB folder."""
+    def fake_download(url, dest, sha, size):
+        dest.write_bytes(b"")
+
+    def fake_extract(archive, dest):
+        bin_dir = dest / "mingw64" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        (bin_dir / "g++.exe").write_bytes(b"fake")
+        (dest / "mingw64" / "big.bin").write_bytes(b"x" * 200)
+
+    result = toolchain.bootstrap_toolchain(
+        tools_dir=tmp_path, _download=fake_download, _extract=fake_extract,
+        _which=lambda n: None, max_bytes=100)
+    assert result["ok"] is False
+    assert "too large" in result["error"]
+    assert not tmp_path.exists()
+
+
+def test_remove_toolchain_frees_space(tmp_path):
+    bin_dir = tmp_path / "mingw64" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "g++.exe").write_bytes(b"0123456789")
+    (tmp_path / "mingw64" / "lib.a").write_bytes(b"01234567890123456789")
+    assert toolchain.remove_toolchain(tools_dir=tmp_path) == {"removed": True, "freed_bytes": 30}
+    assert not tmp_path.exists()
+    assert toolchain.remove_toolchain(tools_dir=tmp_path) == {"removed": False, "freed_bytes": 0}

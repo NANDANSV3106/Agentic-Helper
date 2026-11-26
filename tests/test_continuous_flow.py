@@ -298,3 +298,4 @@ def test_temp_cleanup_rule_in_all_instruction_files():
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert "Temp Cleanup Rule" in text, rel
         assert "remove ALL temp files" in text, rel
+        assert "clean-toolchain" in text, rel
