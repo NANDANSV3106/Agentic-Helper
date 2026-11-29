@@ -10,7 +10,13 @@ echo.
 REM Persistent profile: NOT %TEMP% (Windows cleanup wipes TEMP and the
 REM saved Coursera login with it). This folder survives reboots.
 set USER_DIR=%LOCALAPPDATA%\AgenticHelper\browser-profile
-set TARGET_URL=https://www.coursera.org/programs/be-in-aiml-sk2ib/specializations/cloud-computing
+REM No fixed destination (2026-11-29): just open the browser first.
+REM A friend from another college got Nandan's VVCE Coursera page
+REM because this file forced coursera.org. Now it opens Google, so
+REM anyone signs in with their own Gmail, then enters whatever link
+REM they want. Pass a link to this file to open that link instead:
+REM   launch_browser_windows.bat https://www.coursera.org/learn/...
+set TARGET_URL=https://www.google.com
 if not "%~1"=="" set TARGET_URL=%~1
 
 set BROWSER_EXE=
