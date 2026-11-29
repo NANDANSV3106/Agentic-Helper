@@ -17,7 +17,7 @@ class SyllabusCrawler:
     def set_page(self, page):
         self.page = page
 
-    async def crawl_course_assignments(self, course_slug_or_url: str) -> Dict[str, Any]:
+    async def crawl_course_assignments(self, course_slug_or_url: str, _allow_enroll: bool = True) -> Dict[str, Any]:
         """
         Navigates to the course assignments table and extracts all items with status.
         """
@@ -111,14 +111,70 @@ class SyllabusCrawler:
 
         incomplete = [it for it in deduped if it["status"] not in ("passed", "submitted")]
 
+        # Empty plan can mean "already done" - or "not enrolled": an
+        # unenrolled course shows no assignments at all. Enroll (free
+        # route only) and re-read the plan (2026-11-29). The re-crawl
+        # runs with _allow_enroll=False, so this can recurse once.
+        enrollment_blocked = None
+        if not incomplete and _allow_enroll:
+            res = await self.ensure_enrolled()
+            if res.get("enrolled"):
+                result = await self.crawl_course_assignments(course_slug_or_url, _allow_enroll=False)
+                result["enrolled"] = True
+                return result
+            if res.get("reason") not in (None, "no-enroll-button"):
+                enrollment_blocked = res.get("reason")
+
         return {
             "course_slug": course_slug,
             "total_items": len(deduped),
             "completed_count": len(deduped) - len(incomplete),
             "pending_count": len(incomplete),
             "all_items": deduped,
-            "execution_plan": incomplete
+            "execution_plan": incomplete,
+            "enrolled": False,
+            "enrollment_blocked": enrollment_blocked
         }
+
+    async def ensure_enrolled(self) -> Dict[str, Any]:
+        """Enroll in this course if the page shows an Enroll button
+        (2026-11-29, user request: a specialization run enrolls
+        unenrolled courses itself, without the user enrolling by hand).
+
+        Free route only: clicks Enroll, then Audit / Full Course, No
+        Certificate when a choice dialog appears. NEVER pays: if
+        enrollment asks for payment, it stops and reports
+        payment-or-choice-needed. Returns {"enrolled": bool, ...}.
+        """
+        if not self.page:
+            return {"enrolled": False, "reason": "no-page"}
+        try:
+            return await self.page.evaluate('''async () => {
+                /* AGENTIC_ENROLL_FLOW */
+                const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+                const findBtn = (re) => Array.from(document.querySelectorAll('button, a'))
+                    .find(b => re.test((b.innerText || '').trim()));
+                const enroll = findBtn(/enroll/i);
+                if (!enroll || /unroll|unenroll/i.test(enroll.innerText || '')) {
+                    return {enrolled: false, reason: 'no-enroll-button'};
+                }
+                enroll.click();
+                await sleep(2000);
+                const audit = findBtn(/audit/i) || findBtn(/full course, no certificate/i);
+                if (audit) {
+                    audit.click();
+                    await sleep(2000);
+                    return {enrolled: true, via: 'audit'};
+                }
+                const pay = /payment|add a card|card details/i.test(document.body.innerText || '');
+                const still = findBtn(/^enroll/i);
+                if (pay || still) {
+                    return {enrolled: false, reason: 'payment-or-choice-needed'};
+                }
+                return {enrolled: true, via: 'direct'};
+            }''')
+        except Exception as e:
+            return {"enrolled": False, "reason": f"error: {e}"}
 
     async def crawl_specialization_courses(self, spec_slug_or_url: str) -> List[Dict[str, str]]:
         """

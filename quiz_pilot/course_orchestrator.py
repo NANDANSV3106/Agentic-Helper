@@ -54,6 +54,18 @@ def _unknown_details(questions, unknown_indices):
     return details
 
 
+def _is_pass(result):
+    """A clear pass: passed True, or a completed peer review. Failed,
+    needs-review, and programming handoffs are not passes - their tab
+    stays open (a failed quiz retries in it; a programming spec is
+    handed to the agent from it)."""
+    if not isinstance(result, dict):
+        return False
+    if result.get("passed") is True:
+        return True
+    return result.get("status") in ("PASSED", "reviews_completed", "completed")
+
+
 async def _loop_until_complete(items, run_one, verify_one, max_passes: int = 3):
     """Runs items, then VERIFIES each one, and repeats for whatever is still
     incomplete - until everything verifies complete, a full pass makes no
@@ -111,6 +123,7 @@ class CourseOrchestrator:
         # certificate). The 10-attempt cap is only an infinite-loop
         # guard; Coursera's own attempt limits may stop it sooner.
         self._run_quiz_outcomes = {}
+        self._last_pool_peak = 0  # peak concurrent tabs in the last pool call
 
     @staticmethod
     def _extract_questions_from_api_data(api_data: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -420,6 +433,7 @@ class CourseOrchestrator:
         page,
         items,
         direct_api=None,
+        worker_pages=None,
     ):
         """Solve a flat list of items with ONE shared worker pool.
 
@@ -434,43 +448,87 @@ class CourseOrchestrator:
         the SAME pool - a retry is just another batch, never a
         one-by-one wait on the main page. Passed quizzes are never
         retaken.
+
+        Four-tabs-always (2026-11-27): the pool takes items of ANY
+        kind and ANY course from the one queue - a tab may hold a
+        quiz, a programming assignment, or a peer review, mixed
+        freely. Worker tabs are created once and REUSED across
+        batches and passes: a caller may pass its own worker_pages
+        list (the specialization run does), the pool extends it in
+        place up to max_concurrency and never closes pages it does
+        not own. Peak concurrent tabs are tracked on
+        self._last_pool_peak.
         """
-        worker_pages = [page]
-        num_workers = min(self.max_concurrency, len(items))
-        for _ in range(max(0, num_workers - 1)):
-            worker_pages.append(await context.new_page())
+        owned = worker_pages is None
+        if owned:
+            worker_pages = [page]
+        self._last_pool_peak = 0
 
         async def run_batch(batch_items):
             """One pool pass over batch_items: every worker pulls the
             next item the moment its tab frees."""
             if not batch_items:
                 return []
-            if len(worker_pages) <= 1:
-                return [
-                    await self._solve_item_on_page(worker_pages[0], it, direct_api=direct_api)
+            num_workers = min(self.max_concurrency, len(batch_items))
+            for _ in range(max(0, num_workers - len(worker_pages))):
+                worker_pages.append(await context.new_page())
+            active = worker_pages[:num_workers]
+            in_flight = {"n": 0}
+            peak = {"n": 0}
+            if num_workers <= 1:
+                in_flight["n"] = 1
+                peak["n"] = 1
+                out = [
+                    await self._solve_item_on_page(active[0], it, direct_api=direct_api)
                     for it in batch_items
                 ]
+                self._last_pool_peak = max(self._last_pool_peak, peak["n"])
+                return out
             queue = asyncio.Queue()
             for it in batch_items:
                 await queue.put(it)
 
-            async def worker_loop(w_page):
+            async def worker_loop(idx, w_page):
                 w_res = []
                 while True:
                     try:
                         it = queue.get_nowait()
                     except asyncio.QueueEmpty:
                         break
-                    w_res.append(await self._solve_item_on_page(w_page, it, direct_api=direct_api))
+                    in_flight["n"] += 1
+                    peak["n"] = max(peak["n"], in_flight["n"])
+                    try:
+                        result = await self._solve_item_on_page(w_page, it, direct_api=direct_api)
+                    finally:
+                        in_flight["n"] -= 1
+                    w_res.append(result)
                     queue.task_done()
+                    # Passed: close this tab and open a fresh one for
+                    # the next item (2026-11-29) - but NEVER the main
+                    # tab (idx 0): it is the run's own page, the user
+                    # watches it and later steps reuse it, so it just
+                    # pulls the next item as-is. A failed item keeps
+                    # its tab for the retry; a programming handoff
+                    # keeps its tab too (no pass yet). The fresh page
+                    # replaces the old one at the same index, so the
+                    # pool - and the caller that owns the list - always
+                    # see the live pages.
+                    if _is_pass(result) and idx > 0 and not queue.empty():
+                        try:
+                            await w_page.close()
+                        except Exception:
+                            pass
+                        w_page = await context.new_page()
+                        worker_pages[idx] = w_page
                 return w_res
 
             worker_outputs = await asyncio.gather(
-                *[worker_loop(wp) for wp in worker_pages], return_exceptions=False
+                *[worker_loop(i, wp) for i, wp in enumerate(active)], return_exceptions=False
             )
             out = []
             for o in worker_outputs:
                 out.extend(o)
+            self._last_pool_peak = max(self._last_pool_peak, peak["n"])
             return out
 
         try:
@@ -512,15 +570,19 @@ class CourseOrchestrator:
                 results = list(_by_title.values())
             return results
         finally:
-            # Close helper tabs (leave the main page open). NOTE: no
+            # Close helper tabs ONLY when this call owns them (leave
+            # the main page open). A caller that passed its own list
+            # keeps its tabs for the next pass - the specialization
+            # run closes them once, at the very end. NOTE: no
             # purge_all() here - other runs may share the same cache
             # directory. Cleanup is explicit (CLI clean), per-quiz, or
             # per verified-complete course only.
-            for w_page in worker_pages[1:]:
-                try:
-                    await w_page.close()
-                except Exception:
-                    pass
+            if owned:
+                for w_page in worker_pages[1:]:
+                    try:
+                        await w_page.close()
+                    except Exception:
+                        pass
 
     def _purge_verified_course_cache(self, course_slug, verified):
         """Purge one course's assignment cache after the course verifies
@@ -629,6 +691,8 @@ class CourseOrchestrator:
                 "temp_files_removed": self._purge_all_temp_after_completion(
                     verified is True
                 ),
+                "peak_tabs": self._last_pool_peak,
+                "auto_enrolled": bool(plan.get("enrolled")),
             }
 
     async def auto_complete_specialization(
@@ -696,7 +760,13 @@ class CourseOrchestrator:
             # courses with an identically named quiz never share outcome or
             # memory state.
             remaining = list(target_courses)
+            # Worker tabs live for the WHOLE run (2026-11-27): the
+            # pool reuses them across passes instead of closing and
+            # reopening them every pass. Closed once, at the very end
+            # below.
+            pool_pages = [page]
             all_details = []
+            auto_enrolled = []
             passes = 0
             prev_remaining = None
             while remaining and passes < 3:
@@ -706,6 +776,8 @@ class CourseOrchestrator:
                 for c_info in remaining:
                     plan = await crawler.crawl_course_assignments(c_info["url"])
                     slug = plan.get("course_slug") or ""
+                    if plan.get("enrolled"):
+                        auto_enrolled.append(slug)
                     for it in plan.get("execution_plan", []):
                         if it.get("locked"):
                             # Order only if locked: a locked item waits
@@ -721,10 +793,14 @@ class CourseOrchestrator:
                         it["_course_title"] = c_info.get("title")
                         queued.append(it)
                 if queued:
-                    results = await self._solve_items_with_pool(context, page, queued, direct_api)
+                    self._last_pool_peak = 0
+                    results = await self._solve_items_with_pool(
+                        context, page, queued, direct_api, worker_pages=pool_pages
+                    )
                     all_details.append({
                         "pass": passes,
                         "locked_held": locked_held,
+                        "peak_tabs": self._last_pool_peak,
                         "courses_attempted": [c.get("title") for c in remaining],
                         "items": results,
                     })
@@ -744,6 +820,11 @@ class CourseOrchestrator:
                 prev_remaining = len(still)
                 remaining = still
 
+            for _wp in pool_pages[1:]:
+                try:
+                    await _wp.close()
+                except Exception:
+                    pass
             completed = [c for c in target_courses if c not in remaining]
             cache_purged = {}
             for c in completed:
@@ -766,6 +847,7 @@ class CourseOrchestrator:
                 ],
                 "passes": passes,
                 "details": all_details,
+                "auto_enrolled": auto_enrolled,
                 "cache_purged": cache_purged,
                 "temp_files_removed": temp_files_removed,
             }

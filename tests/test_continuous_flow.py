@@ -215,7 +215,7 @@ def test_continuous_flow_rule_in_all_instruction_files():
 
 
 def _run_spec_with_cache(monkeypatch, courses, plans_by_call, cache, solver,
-                         seed_memory=None):
+                         seed_memory=None, crawler_factory=None):
     """Full specialization run against a tmp cache dir; returns
     (result, context, orchestrator)."""
     main_page = FakePage("https://www.coursera.org/specializations/test-spec")
@@ -229,8 +229,9 @@ def _run_spec_with_cache(monkeypatch, courses, plans_by_call, cache, solver,
     monkeypatch.setattr(co, "async_playwright", lambda: FakePlaywright(browser))
     monkeypatch.setattr(co, "ensure_browser_visible_once", lambda *a, **k: True)
     monkeypatch.setattr(co, "_dedicated_page", fake_dedicated)
-    monkeypatch.setattr(co, "SyllabusCrawler",
-                        make_locking_crawler(courses, plans_by_call, calls))
+    if crawler_factory is None:
+        crawler_factory = make_locking_crawler(courses, plans_by_call, calls)
+    monkeypatch.setattr(co, "SyllabusCrawler", crawler_factory)
     monkeypatch.setattr(co, "CourseraDirectAPI", FakeAPI)
     monkeypatch.setattr(co.CourseOrchestrator, "_solve_item_on_page", solver)
     orch = co.CourseOrchestrator(cdp_url="http://127.0.0.1:9222",
@@ -299,3 +300,201 @@ def test_temp_cleanup_rule_in_all_instruction_files():
         assert "Temp Cleanup Rule" in text, rel
         assert "remove ALL temp files" in text, rel
         assert "clean-toolchain" in text, rel
+
+
+class MixedKindSolver:
+    """Records kinds in flight; passes everything."""
+
+    def __init__(self):
+        self.start_order = []
+        self.in_flight = 0
+        self.peak = 0
+        self.peak_kinds = set()
+        self._active_kinds = {}
+
+    async def __call__(self, page, item, direct_api=None):
+        title = item["title"]
+        self.start_order.append(title)
+        self._active_kinds[title] = item.get("type", "?")
+        self.in_flight += 1
+        if self.in_flight > self.peak:
+            self.peak = self.in_flight
+            self.peak_kinds = set(self._active_kinds.values())
+        await asyncio.sleep(0.01)
+        self.in_flight -= 1
+        del self._active_kinds[title]
+        return {"title": title, "url": item["url"],
+                "status": "submitted", "passed": True}
+
+
+def test_pool_mixes_kinds_across_four_tabs(monkeypatch):
+    """Four Tabs Always (2026-11-27): a mixed queue - quizzes,
+    programming, peer review, across two courses - runs 4 tabs at
+    once, with mixed kinds in flight at the peak, in course-major
+    start order. No same-course / same-kind condition."""
+    main_page = FakePage("https://www.coursera.org/specializations/test-spec")
+    context = FakeContext(main_page)
+    items = [
+        {"title": "Quiz 1 [course-a]", "type": "quiz", "url": "https://www.coursera.org/learn/course-a/quiz/1"},
+        {"title": "Prog 1 [course-a]", "type": "programming", "url": "https://www.coursera.org/learn/course-a/programming/1"},
+        {"title": "Quiz 1 [course-b]", "type": "quiz", "url": "https://www.coursera.org/learn/course-b/quiz/1"},
+        {"title": "Peer 1 [course-b]", "type": "peer_review", "url": "https://www.coursera.org/learn/course-b/peer/1"},
+        {"title": "Prog 2 [course-b]", "type": "programming", "url": "https://www.coursera.org/learn/course-b/programming/2"},
+        {"title": "Quiz 2 [course-a]", "type": "quiz", "url": "https://www.coursera.org/learn/course-a/quiz/2"},
+    ]
+    solver = MixedKindSolver()
+    monkeypatch.setattr(co.CourseOrchestrator, "_solve_item_on_page", solver)
+    orch = co.CourseOrchestrator(cdp_url="http://127.0.0.1:9222", max_concurrency=4)
+    results = asyncio.run(orch._solve_items_with_pool(context, main_page, items))
+    assert len(results) == 6
+    assert solver.peak == 4
+    assert len(solver.peak_kinds) >= 2
+    # The first 4 pulls are the queue's first 4 items (course-major);
+    # as a set, since gather scheduling can interleave the 5th pull.
+    assert set(solver.start_order[:4]) == {it["title"] for it in items[:4]}
+    assert orch._last_pool_peak == 4
+    # Helper tabs are closed when the pool owns them.
+    assert all(p.closed for p in context._extra)
+
+
+class PageTrackingSolver:
+    """Passes everything; records which page handled each item."""
+
+    def __init__(self):
+        self.pages_seen = []
+
+    async def __call__(self, page, item, direct_api=None):
+        self.pages_seen.append(id(page))
+        await asyncio.sleep(0.01)
+        return {"title": item["title"], "url": item["url"],
+                "status": "submitted", "passed": True}
+
+
+def test_spec_reuses_worker_tabs_across_passes(monkeypatch, tmp_path):
+    """Four Tabs Always (2026-11-27): worker tabs live for the whole
+    specialization run - pass 1 opens 1 helper tab (2 items), pass 2
+    reuses it and adds 2 more (4 items): 3 helper tabs total, not 4,
+    and the same 4 pages do all the work."""
+    a = {"title": "Course A", "slug": "course-a",
+         "url": "https://www.coursera.org/learn/course-a"}
+    q = lambda n: {"title": f"Quiz {n}", "type": "quiz",
+                   "url": a["url"] + f"/quiz/quiz-{n}", "locked": False}
+    plans_by_call = {a["url"]: [[q(1), q(2)], [q(3), q(4), q(5), q(6)],
+                                [q(3), q(4), q(5), q(6)], []]}
+    cache = tmp_path / "cache"
+    solver = PageTrackingSolver()
+    out, context, orch = _run_spec_with_cache(
+        monkeypatch, [a], plans_by_call, cache, solver)
+    assert out["status"] == "completed"
+    assert context.new_pages_opened == 3
+    assert len(set(solver.pages_seen)) == 4  # main page + 3 helpers
+    assert out["details"][0]["peak_tabs"] == 2
+    assert out["details"][1]["peak_tabs"] == 4
+
+
+def test_four_tabs_always_rule_in_all_instruction_files():
+    for rel in INSTRUCTION_FILES:
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "Four Tabs Always" in text, rel
+        assert "mixed kinds across tabs is expected" in text, rel
+        assert "never raise the window" in text, rel
+
+
+class FailingOnceSolver:
+    """Fails each listed title once, then passes everything."""
+
+    def __init__(self, fail_once):
+        self.fail_once = set(fail_once)
+        self.failed = set()
+
+    async def __call__(self, page, item, direct_api=None):
+        title = item["title"]
+        # The failing item is deliberately slower, so a passing worker
+        # grabs the next queued item first (a fresh tab); the failed
+        # tab then finds the queue empty and keeps its tab.
+        await asyncio.sleep(0.05 if title in self.fail_once and title not in self.failed else 0.01)
+        if title in self.fail_once and title not in self.failed:
+            self.failed.add(title)
+            return {"title": title, "url": item["url"],
+                    "status": "submitted", "passed": False}
+        return {"title": title, "url": item["url"],
+                "status": "submitted", "passed": True}
+
+
+def _pool_items(n, prefix="Quiz"):
+    return [{"title": f"{prefix} {i} [course-a]", "type": "quiz",
+             "url": f"https://www.coursera.org/learn/course-a/quiz/{i}"}
+            for i in range(1, n + 1)]
+
+
+def test_pool_closes_tab_on_pass_and_opens_fresh_one(monkeypatch):
+    """Tab lifecycle (2026-11-29): after an assignment passes, its
+    tab closes and a fresh tab opens for the next item. 6 items on
+    4 tabs: 3 helper tabs at start + 1 fresh one - the main tab
+    takes one of the 2 remaining items itself (it never closes),
+    so only 1 helper pass finds work queued = 4 pages opened; the
+    pool closes them all at the end."""
+    main_page = FakePage("https://www.coursera.org/specializations/test-spec")
+    context = FakeContext(main_page)
+    solver = FakeSolver()
+    monkeypatch.setattr(co.CourseOrchestrator, "_solve_item_on_page", solver)
+    orch = co.CourseOrchestrator(cdp_url="http://127.0.0.1:9222", max_concurrency=4)
+    results = asyncio.run(orch._solve_items_with_pool(context, main_page, _pool_items(6)))
+    assert len(results) == 6
+    assert context.new_pages_opened == 4
+    assert all(p.closed for p in context._extra)
+
+
+def test_pool_keeps_tab_on_fail(monkeypatch):
+    """Tab lifecycle (2026-11-29): a failed item keeps its tab for
+    the retry - only a pass closes a tab. 5 items, 1 fails once:
+    the first pass opens 3 helpers + 1 fresh tab (the first pass
+    that finishes pulls the 5th item); the retry pass runs on the
+    same pages and opens none."""
+    main_page = FakePage("https://www.coursera.org/specializations/test-spec")
+    context = FakeContext(main_page)
+    solver = FailingOnceSolver(["Quiz 1 [course-a]"])
+    monkeypatch.setattr(co.CourseOrchestrator, "_solve_item_on_page", solver)
+    orch = co.CourseOrchestrator(cdp_url="http://127.0.0.1:9222", max_concurrency=4)
+    results = asyncio.run(orch._solve_items_with_pool(context, main_page, _pool_items(5)))
+    assert len(results) == 5
+    assert context.new_pages_opened == 4
+
+
+def test_spec_reports_auto_enrolled_courses(monkeypatch, tmp_path):
+    """Auto-enroll (2026-11-29): a course whose crawl reports
+    enrolled=True lands in the run result's auto_enrolled list."""
+    a = {"title": "Course A", "slug": "course-a",
+         "url": "https://www.coursera.org/learn/course-a"}
+    q1 = {"title": "Quiz 1", "type": "quiz",
+          "url": a["url"] + "/quiz/quiz-1", "locked": False}
+
+    class EnrollingCrawler:
+        def __init__(self, page=None):
+            self.calls = 0
+
+        async def crawl_specialization_courses(self, spec_url):
+            return [a]
+
+        async def crawl_course_assignments(self, course_slug_or_url, _allow_enroll=True):
+            self.calls += 1
+            if self.calls == 1:
+                return {"course_slug": "course-a", "execution_plan": [dict(q1)],
+                        "enrolled": True, "enrollment_blocked": None}
+            return {"course_slug": "course-a", "execution_plan": [],
+                    "enrolled": False, "enrollment_blocked": None}
+
+    cache = tmp_path / "cache"
+    out, context, orch = _run_spec_with_cache(
+        monkeypatch, [a], {}, cache, FakeSolver(),
+        crawler_factory=EnrollingCrawler)
+    assert out["status"] == "completed"
+    assert out["auto_enrolled"] == ["course-a"]
+
+
+def test_auto_enroll_rule_and_close_tab_rule_in_all_instruction_files():
+    for rel in INSTRUCTION_FILES:
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "Auto-Enroll Rule" in text, rel
+        assert "Never pay, never enter card details" in text, rel
+        assert "close its tab and open a fresh tab" in text, rel

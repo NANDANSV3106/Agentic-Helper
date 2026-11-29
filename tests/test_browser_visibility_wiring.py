@@ -8,10 +8,11 @@ silently. ensure_browser() already knew how to raise the window, but
 nothing called it outside the explicit launch_browser tool.
 
 Fix: browser_launcher.ensure_browser_visible_once() raises the window
-exactly once per process, wired into the MCP tool handler (when a
-browser is already running - it never launches from there), the
+exactly once per process, wired into the launch_browser tool, the
 orchestrator's course/specialization runs, and the scheduler's three
-entry points.
+entry points. The per-tool-call MCP handler deliberately does NOT
+raise it (2026-11-27): after the run starts, the user may be working
+in another app and a raise would interrupt them.
 """
 import inspect
 
@@ -128,9 +129,11 @@ def test_launch_browser_already_running_returns_tuple(monkeypatch):
 def test_entry_points_are_wired():
     from quiz_pilot import mcp_server, course_orchestrator, tab_scheduler
 
+    # 2026-11-27: the per-tool-call handler must NOT raise the window -
+    # Chrome is brought to the front ONCE at run start, never mid-run
+    # (a raise would interrupt the user's work in another app).
     mcp_src = inspect.getsource(mcp_server)
-    assert "ensure_browser_visible_once" in mcp_src
-    assert "is_browser_running(_port)" in mcp_src  # raise only when already running
+    assert "ensure_browser_visible_once" not in mcp_src
 
     orch_src = inspect.getsource(course_orchestrator)
     assert orch_src.count("ensure_browser_visible_once()") >= 2  # course + specialization

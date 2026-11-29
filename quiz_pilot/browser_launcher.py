@@ -425,10 +425,16 @@ def launch_browser(url: Optional[str] = None, port: int = CDP_DEFAULT_PORT) -> T
     verifies the CDP endpoint actually responds (up to ~20 s), and brings the
     browser window to the front so the user can see it and log in.
     """
+    global _visibility_ensured
     if is_browser_running(port):
         if url:
             open_url_in_running_browser(url, port)
-        bring_browser_to_front(port)
+        # Raise the window ONLY the first time (2026-11-27): the user
+        # wants to see the run start, but a repeat launch_browser call
+        # mid-run must not yank Chrome over whatever they are doing.
+        if _visibility_ensured:
+            return True, f"Browser is already running and listening on port {port} (window already shown at run start; not raised again)."
+        ensure_browser_visible_once(port)
         return True, f"Browser is already running and listening on port {port} (window brought to front)."
 
     candidates = get_browser_candidates()
@@ -500,6 +506,7 @@ def launch_browser(url: Optional[str] = None, port: int = CDP_DEFAULT_PORT) -> T
             if target_url:
                 open_url_in_running_browser(target_url, port)
             raised = bring_browser_to_front(port)
+            _visibility_ensured = True  # raised once at launch; later calls must not re-raise
             front_note = "window brought to front" if raised else "window may be behind other windows"
             msg = f"Successfully launched {os.path.basename(browser_bin)} on port {port} and opened {target_url} ({front_note})!"
             if breakaway_refused:
@@ -566,8 +573,19 @@ def ensure_browser(url: Optional[str] = None, port: int = CDP_DEFAULT_PORT) -> b
     if is_browser_running(port):
         if url:
             open_url_in_running_browser(url, port)
-        bring_browser_to_front(port)
-        return True
+        if bring_browser_to_front(port):
+            return True
+        # The browser is alive but its window cannot be surfaced
+        # (cloaked on another virtual desktop, or windowless). Close
+        # this instance and relaunch: a fresh Chrome always opens its
+        # window on the current desktop, in front, with the same
+        # persistent profile (login preserved). Only done at run
+        # start, before any work is in progress.
+        if _close_browser_via_cdp(port):
+            ok, msg = launch_browser(url=url, port=port)
+            print(msg)
+            return ok
+        return True  # could not close it - an invisible working browser beats none
     ok, msg = launch_browser(url=url, port=port)
     print(msg)
     return ok

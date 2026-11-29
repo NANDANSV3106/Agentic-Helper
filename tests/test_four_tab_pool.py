@@ -178,9 +178,12 @@ def test_pool_caps_at_four_and_backfills_from_next_course(monkeypatch):
     assert out["status"] == "completed"
     assert out["courses_completed"] == 2
     assert out["passes"] == 1
-    # 4 tabs total: main page + 3 opened, even though 5 items exist.
+    # 4 tabs total at any moment: main page + 3 helpers. The main
+    # tab takes the 5th item itself (it never closes, 2026-11-29),
+    # so no fresh tab is needed here - still max 4 in flight.
     assert context.new_pages_opened == 3
     assert solver.max_in_flight == 4
+    assert out["details"][0]["peak_tabs"] == 4
     # Course-major order, backfilled: A's 2 items first, then B's items
     # fill the free tabs; the 5th item starts only after a slot frees.
     assert solver.start_order == [
