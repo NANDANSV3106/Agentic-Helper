@@ -166,14 +166,18 @@ def _raise_browser_window_windows(tab_title: str = "") -> bool:
         if target_hwnd is None:
             return False
 
-        SW_RESTORE, SW_MAXIMIZE = 9, 3
+        # Minimized on purpose (2026-11-29): the user minimized Chrome
+        # to do other work. Leave it minimized - the run works against
+        # it over CDP, and restoring it would yank it over whatever
+        # they are doing. A minimized window is not a broken window.
+        if user32.IsIconic(target_hwnd):
+            return True
+
+        SW_MAXIMIZE = 3
         VK_MENU, KEYEVENTF_KEYUP = 0x12, 0x0002
         # Simulated Alt press releases the foreground lock for this process.
         user32.keybd_event(VK_MENU, 0, 0, 0)
         user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
-
-        if user32.IsIconic(target_hwnd):
-            user32.ShowWindow(target_hwnd, SW_RESTORE)
 
         cur_thread = kernel32.GetCurrentThreadId()
         win_thread = user32.GetWindowThreadProcessId(target_hwnd, None)
@@ -530,7 +534,9 @@ def ensure_browser_visible_once(port: int = CDP_DEFAULT_PORT) -> bool:
     worked in a browser the user could not see (reported 2026-11-01:
     a full run executed with no visible window). Callers invoke this
     before their first CDP connection; the once-guard keeps later calls
-    free and never steals focus mid-run.
+    free and never steals focus mid-run. A minimized window is left
+    minimized (2026-11-29) - the user minimized it on purpose, and
+    the run works against it over CDP.
     """
     global _visibility_ensured
     if _visibility_ensured:
@@ -544,10 +550,11 @@ def ensure_browser_visible_once(port: int = CDP_DEFAULT_PORT) -> bool:
 
 def _close_browser_via_cdp(port: int = CDP_DEFAULT_PORT, timeout: float = 6.0) -> bool:
     """Gracefully closes the running browser by closing all its page targets
-    over CDP, then waits for the port to free. Used only when the browser is
-    alive but its window cannot be surfaced (cloaked/windowless): a fresh
-    launch then creates a window on the CURRENT desktop. Returns True when
-    the browser actually exited."""
+    over CDP, then waits for the port to free. Returns True when the
+    browser actually exited. Retained as a utility only - nothing calls
+    it automatically any more (2026-11-29): the server never closes the
+    user's browser on its own, after the close-and-relaunch fallback
+    killed a working Chrome and its in-job replacement died with it."""
     try:
         tabs = _cdp_get(port, "/json/list")
         if isinstance(tabs, list):
@@ -568,24 +575,20 @@ def _close_browser_via_cdp(port: int = CDP_DEFAULT_PORT, timeout: float = 6.0) -
 
 
 def ensure_browser(url: Optional[str] = None, port: int = CDP_DEFAULT_PORT) -> bool:
-    """Ensures browser is alive and listening, launching if needed, navigating
-    to the target URL, and bringing the window to the front."""
+    """Ensures browser is alive and listening, launching if needed,
+    navigating to the target URL, and raising the window once when it
+    is not minimized. A running browser is NEVER closed or relaunched
+    from here (2026-11-29): the old close-and-relaunch fallback killed
+    a working Chrome, and its replacement - spawned inside the IDE job
+    - died with it (ECONNREFUSED on 9222). An invisible working
+    browser beats a dead one; the run works against it over CDP."""
     if is_browser_running(port):
         if url:
             open_url_in_running_browser(url, port)
-        if bring_browser_to_front(port):
-            return True
-        # The browser is alive but its window cannot be surfaced
-        # (cloaked on another virtual desktop, or windowless). Close
-        # this instance and relaunch: a fresh Chrome always opens its
-        # window on the current desktop, in front, with the same
-        # persistent profile (login preserved). Only done at run
-        # start, before any work is in progress.
-        if _close_browser_via_cdp(port):
-            ok, msg = launch_browser(url=url, port=port)
-            print(msg)
-            return ok
-        return True  # could not close it - an invisible working browser beats none
+        # Best effort only: a minimized window stays minimized, and a
+        # window that cannot be surfaced is left alone.
+        bring_browser_to_front(port)
+        return True
     ok, msg = launch_browser(url=url, port=port)
     print(msg)
     return ok

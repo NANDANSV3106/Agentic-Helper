@@ -12,7 +12,12 @@ exactly once per process, wired into the launch_browser tool, the
 orchestrator's course/specialization runs, and the scheduler's three
 entry points. The per-tool-call MCP handler deliberately does NOT
 raise it (2026-11-27): after the run starts, the user may be working
-in another app and a raise would interrupt them.
+in another app and a raise would interrupt them. And since
+2026-11-29 the raise is best-effort and never destructive: a
+minimized window stays minimized, and a window that cannot be
+surfaced is left alone - the server NEVER closes the user's browser
+or relaunches it, after the old close-and-relaunch fallback killed a
+working Chrome and its in-job replacement died with it.
 """
 import inspect
 
@@ -37,28 +42,24 @@ def test_visible_once_raises_only_once(monkeypatch):
         bl._visibility_ensured = False
 
 
-def test_ensure_browser_relaunches_when_window_cannot_surface(monkeypatch):
-    """The reported failure: browser alive on CDP, raise 'succeeds', yet no
-    window anywhere (cloaked on another virtual desktop). ensure_browser
-    must now detect the failed raise, close that instance over CDP, and
-    relaunch fresh - a new window always lands on the current desktop."""
+def test_ensure_browser_never_closes_or_relaunches_when_window_cannot_surface(monkeypatch):
+    """The reported failure (2026-11-29): browser alive on CDP, raise
+    fails (cloaked on another virtual desktop) - the old code closed
+    that working Chrome and relaunched it inside the IDE job, where
+    Windows killed it (ECONNREFUSED 127.0.0.1:9222). ensure_browser
+    must now leave it alone: no close, no relaunch - the run works
+    against the hidden browser over CDP, and an invisible working
+    browser beats a dead one."""
     calls = {"close": 0, "launch": 0}
     monkeypatch.setattr(bl, "is_browser_running", lambda port=9222: True)
     monkeypatch.setattr(bl, "open_url_in_running_browser", lambda url, port=9222: True)
     monkeypatch.setattr(bl, "bring_browser_to_front", lambda port=9222: False)
-
-    def fake_close(port=9222, timeout=6.0):
-        calls["close"] += 1
-        return True
-
-    def fake_launch(url=None, port=9222):
-        calls["launch"] += 1
-        return True, "launched"
-
-    monkeypatch.setattr(bl, "_close_browser_via_cdp", fake_close)
-    monkeypatch.setattr(bl, "launch_browser", fake_launch)
+    monkeypatch.setattr(bl, "_close_browser_via_cdp",
+                        lambda port=9222, timeout=6.0: calls.__setitem__("close", calls["close"] + 1) or True)
+    monkeypatch.setattr(bl, "launch_browser",
+                        lambda url=None, port=9222: calls.__setitem__("launch", calls["launch"] + 1) or (True, "x"))
     assert bl.ensure_browser(url="https://www.coursera.org") is True
-    assert calls == {"close": 1, "launch": 1}
+    assert calls == {"close": 0, "launch": 0}
 
 
 def test_ensure_browser_keeps_browser_when_raise_works(monkeypatch):
@@ -74,16 +75,20 @@ def test_ensure_browser_keeps_browser_when_raise_works(monkeypatch):
     assert calls == {"close": 0, "launch": 0}  # healthy path: no disruption
 
 
-def test_ensure_browser_leaves_unclosable_browser_alone(monkeypatch):
+def test_ensure_browser_leaves_unsurfacable_browser_alone(monkeypatch):
+    """No close is even attempted any more (2026-11-29): the raise
+    fails, the browser stays exactly as it is, the run continues
+    over CDP."""
+    calls = {"close": 0, "launch": 0}
     monkeypatch.setattr(bl, "is_browser_running", lambda port=9222: True)
     monkeypatch.setattr(bl, "open_url_in_running_browser", lambda url, port=9222: True)
     monkeypatch.setattr(bl, "bring_browser_to_front", lambda port=9222: False)
-    monkeypatch.setattr(bl, "_close_browser_via_cdp", lambda port=9222, timeout=6.0: False)
+    monkeypatch.setattr(bl, "_close_browser_via_cdp",
+                        lambda port=9222, timeout=6.0: calls.__setitem__("close", calls["close"] + 1) or False)
     monkeypatch.setattr(bl, "launch_browser",
-                        lambda url=None, port=9222: (_ for _ in ()).throw(AssertionError("must not launch")))
-    # Could not close it: keep the (invisible but working) browser rather
-    # than failing the run.
+                        lambda url=None, port=9222: calls.__setitem__("launch", calls["launch"] + 1) or (True, "x"))
     assert bl.ensure_browser(url="https://www.coursera.org") is True
+    assert calls == {"close": 0, "launch": 0}
 
 
 def test_close_browser_via_cdp_closes_all_pages(monkeypatch):

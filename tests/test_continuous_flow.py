@@ -498,3 +498,11 @@ def test_auto_enroll_rule_and_close_tab_rule_in_all_instruction_files():
         assert "Auto-Enroll Rule" in text, rel
         assert "Never pay, never enter card details" in text, rel
         assert "close its tab and open a fresh tab" in text, rel
+
+
+def test_do_not_disturb_rule_in_all_instruction_files():
+    for rel in INSTRUCTION_FILES:
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "Do Not Disturb Rule" in text, rel
+        assert "it stays minimized" in text, rel
+        assert "the user never opens a link" in text, rel
