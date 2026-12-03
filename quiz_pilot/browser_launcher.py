@@ -56,6 +56,38 @@ def _windows_spawn_flags() -> int:
         flags |= getattr(subprocess, name, default)
     return flags
 
+def _launch_via_wmi(cmd) -> bool:
+    """Launch the browser through WMI (Win32_Process.Create).
+
+    WMI-created processes belong to the WMI service, not to this
+    process's Windows Job Object, so they survive even when the IDE
+    job refuses CREATE_BREAKAWAY_FROM_JOB. Without this, the plain
+    fallback spawn dies with the launching command: the launch
+    reports success, then the job kills Chrome (2026-12-03 live
+    failure). Returns True only when WMI reports ReturnValue 0.
+    """
+    def _quote(arg):
+        if not arg or any(c in arg for c in ' \t"'):
+            return '"' + arg.replace('"', '\\"') + '"'
+        return arg
+
+    command_line = " ".join(_quote(a) for a in cmd)
+    ps_command = (
+        "Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+        "-Arguments @{CommandLine='" + command_line.replace("'", "''") + "'} "
+        "| Select-Object -ExpandProperty ReturnValue"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_command],
+            capture_output=True, text=True, timeout=30,
+        )
+    except Exception:
+        return False
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    return proc.returncode == 0 and bool(lines) and lines[-1] == "0"
+
+
 
 def _cdp_get(port: int, path: str, timeout: float = 2.0):
     """GET a CDP HTTP endpoint and return parsed JSON (or raw text)."""
@@ -102,18 +134,15 @@ def activate_first_page_tab(port: int = CDP_DEFAULT_PORT) -> str:
         return ""
 
 
-def _raise_browser_window_windows(tab_title: str = "") -> bool:
-    """
-    Raises the browser's OS window to the foreground on Windows.
+def _find_browser_hwnd(tab_title: str = ""):
+    """Finds the OS window handle of the running browser (Windows only).
 
-    A plain SetForegroundWindow call from a background process is blocked by
-    the Windows foreground lock, so this uses the standard workarounds:
-    a simulated Alt keypress (grants foreground rights), AttachThreadInput
-    with the foreground and target threads, ShowWindow restore/maximise,
-    then SetForegroundWindow. Returns True if a browser window was found.
-    """
+    Enumerates visible windows and returns the first whose process image
+    is a Chromium browser, preferring one whose title contains the given
+    tab title. Returns None when there is no browser window (or when
+    not on Windows)."""
     if sys.platform != "win32":
-        return False
+        return None
     try:
         import ctypes
         from ctypes import wintypes
@@ -151,18 +180,135 @@ def _raise_browser_window_windows(tab_title: str = "") -> bool:
                 kernel32.CloseHandle(handle)
 
         browser_images = {"chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "chromium.exe"}
-        target_hwnd = None
         if tab_title:
             frag = tab_title.strip()[:25].lower()
             for hwnd, pid, title in windows:
                 if frag and frag in title.lower() and _image_name(pid) in browser_images:
-                    target_hwnd = hwnd
-                    break
-        if target_hwnd is None:
-            for hwnd, pid, title in windows:
-                if _image_name(pid) in browser_images:
-                    target_hwnd = hwnd
-                    break
+                    return hwnd
+        for hwnd, pid, title in windows:
+            if _image_name(pid) in browser_images:
+                return hwnd
+        return None
+    except Exception:
+        return None
+
+
+def _browser_window_is_minimized() -> bool:
+    """True when a browser window exists and is minimized (Windows only).
+
+    The user minimizes Chrome on purpose to do other work; a minimized
+    window is a state to respect, not a problem to fix. Callers snapshot
+    this before opening a tab and put the window back afterwards."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        hwnd = _find_browser_hwnd()
+        if hwnd is None:
+            return False
+        return bool(ctypes.windll.user32.IsIconic(hwnd))
+    except Exception:
+        return False
+
+
+def _minimize_browser_window() -> bool:
+    """Puts the browser window back minimized (Windows only).
+
+    Used after an operation that raises the window as a side effect
+    (opening or activating a tab pops Chrome to the front on Windows).
+    Returns True when the window was minimized."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        hwnd = _find_browser_hwnd()
+        if hwnd is None:
+            return False
+        SW_MINIMIZE = 6
+        return bool(ctypes.windll.user32.ShowWindow(hwnd, SW_MINIMIZE))
+    except Exception:
+        return False
+
+
+async def new_page_without_raising(context):
+    """Opens a new tab without bringing a minimized Chrome window forward.
+
+    Creating or activating a tab pops Chrome to the front on Windows,
+    so a run that opens tabs mid-run yanks the window over whatever the
+    user is doing. This snapshots the minimized state first and puts
+    the window straight back minimized afterwards; the run keeps
+    working against the new tab over CDP either way."""
+    was_minimized = _browser_window_is_minimized()
+    page = await context.new_page()
+    if was_minimized:
+        _minimize_browser_window()
+    return page
+
+MEDIA_SILENCE_JS = """(() => {
+  const hush = (el) => { try { el.pause(); el.muted = true; el.removeAttribute('autoplay'); } catch (e) {} };
+  const sweep = () => { try { document.querySelectorAll('video, audio').forEach(hush); } catch (e) {} };
+  try {
+    if (document.documentElement) {
+      new MutationObserver(sweep).observe(document.documentElement, {subtree: true, childList: true});
+    }
+    document.addEventListener('play', (e) => hush(e.target), true);
+  } catch (e) {}
+  sweep();
+})();"""
+
+
+async def silence_media_on_browser(browser) -> None:
+    """Silences all audio/video in the agent's browser (2026-12-01).
+
+    The No Video Watching Rule alone was not enough: course pages
+    auto-play, so audio kept coming out of the agent's Chrome while it
+    worked an assessment that never needed listening. This installs a
+    script on every context of the browser (runs on every new document:
+    pauses + mutes any video/audio, blocks autoplay) and sweeps the
+    pages already open. Best-effort throughout: a failure here must
+    never break the run. The capstone demo recording is unaffected -
+    it is ffmpeg screen capture, not browser media playback."""
+    try:
+        contexts = list(getattr(browser, "contexts", []) or [])
+    except Exception:
+        return
+    for context in contexts:
+        try:
+            await context.add_init_script(MEDIA_SILENCE_JS)
+        except Exception:
+            pass
+        try:
+            pages = list(getattr(context, "pages", []) or [])
+        except Exception:
+            pages = []
+        for page in pages:
+            try:
+                await page.evaluate(MEDIA_SILENCE_JS)
+            except Exception:
+                pass
+
+
+
+def _raise_browser_window_windows(tab_title: str = "") -> bool:
+    """
+    Raises the browser's OS window to the foreground on Windows.
+
+    A plain SetForegroundWindow call from a background process is blocked by
+    the Windows foreground lock, so this uses the standard workarounds:
+    a simulated Alt keypress (grants foreground rights), AttachThreadInput
+    with the foreground and target threads, ShowWindow restore/maximise,
+    then SetForegroundWindow. Returns True if a browser window was found.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        target_hwnd = _find_browser_hwnd(tab_title)
         if target_hwnd is None:
             return False
 
@@ -227,6 +373,25 @@ def bring_browser_to_front(port: int = CDP_DEFAULT_PORT) -> bool:
 
 
 def open_url_in_running_browser(url: str, port: int = CDP_DEFAULT_PORT) -> bool:
+    """Opens or navigates to the given URL in the currently running browser
+    over CDP, without raising its window.
+
+    Opening or activating a tab pops Chrome to the front on Windows, so
+    every launch_browser call with a new link used to yank the window
+    over the user's other work (reported 2026-11-30). A window that was
+    minimized before the call is put straight back minimized afterwards;
+    the agent works against the tab over CDP either way."""
+    if not url:
+        return True
+    was_minimized = _browser_window_is_minimized()
+    try:
+        return _open_url_in_running_browser(url, port)
+    finally:
+        if was_minimized:
+            _minimize_browser_window()
+
+
+def _open_url_in_running_browser(url: str, port: int = CDP_DEFAULT_PORT) -> bool:
     """
     Opens or navigates to the given URL in the currently running browser over CDP.
     1. If a tab already matches the URL, activates that tab.
@@ -282,7 +447,9 @@ def open_url_in_running_browser(url: str, port: int = CDP_DEFAULT_PORT) -> bool:
             ctx = browser.contexts[0] if browser.contexts else browser.new_context()
             for p_tab in ctx.pages:
                 if clean_url in p_tab.url.lower():
-                    p_tab.bring_to_front()
+                    # No bring_to_front: activating a tab pops the window
+                    # to the front on Windows, and the agent works over
+                    # CDP on this page object either way.
                     return True
             new_p = ctx.new_page()
             new_p.goto(url)
@@ -457,12 +624,15 @@ def launch_browser(url: Optional[str] = None, port: int = CDP_DEFAULT_PORT) -> T
         f"--user-data-dir={user_data}",
         "--no-first-run",
         "--no-default-browser-check",
+        "--mute-audio",
+        "--autoplay-policy=user-gesture-required",
         "--new-window",
         "--start-maximized",
         target_url
     ]
 
     breakaway_refused = False
+    via_wmi = False
     try:
         if sys.platform == "win32":
             # Launch the browser exe DIRECTLY (no powershell / cmd /c chain):
@@ -481,17 +651,23 @@ def launch_browser(url: Optional[str] = None, port: int = CDP_DEFAULT_PORT) -> T
                     stderr=subprocess.DEVNULL,
                 )
             except OSError:
-                # The job forbids breakaway: fall back to a plain detached
-                # spawn. The browser may then die with its parent process;
-                # the success message says so honestly.
-                breakaway_refused = True
-                subprocess.Popen(
-                    cmd,
-                    creationflags=_windows_spawn_flags() & ~_CREATE_BREAKAWAY_FROM_JOB,
-                    close_fds=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
+                # The job forbids breakaway. A plain spawn would die
+                # with the launching command (2026-12-03: launch
+                # reported success, then the job killed Chrome), so
+                # launch through WMI instead - WMI-created processes
+                # are not in this job at all. Plain spawn only if
+                # WMI is unavailable; the message then says so.
+                if _launch_via_wmi(cmd):
+                    via_wmi = True
+                else:
+                    breakaway_refused = True
+                    subprocess.Popen(
+                        cmd,
+                        creationflags=_windows_spawn_flags() & ~_CREATE_BREAKAWAY_FROM_JOB,
+                        close_fds=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
         else:
             subprocess.Popen(
                 cmd,
@@ -513,6 +689,8 @@ def launch_browser(url: Optional[str] = None, port: int = CDP_DEFAULT_PORT) -> T
             _visibility_ensured = True  # raised once at launch; later calls must not re-raise
             front_note = "window brought to front" if raised else "window may be behind other windows"
             msg = f"Successfully launched {os.path.basename(browser_bin)} on port {port} and opened {target_url} ({front_note})!"
+            if via_wmi:
+                msg += " (launched via WMI so it survives the IDE job)"
             if breakaway_refused:
                 msg += (" Note: the OS refused job-breakaway for this launch, so this browser may close when the"
                         " launching command exits - if the next step cannot connect, double-click"

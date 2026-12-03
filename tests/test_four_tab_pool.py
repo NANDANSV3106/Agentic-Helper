@@ -226,11 +226,11 @@ def test_failed_quiz_retried_until_pass_in_pool(monkeypatch):
     assert solver.calls["Quiz 2 [course-a]"] == 1  # passed first time, never retaken
 
 
-def test_instruction_files_carry_four_tab_max_rule():
+def test_instruction_files_carry_tab_limit_rule():
     for rel in INSTRUCTION_FILES:
         text = (ROOT / rel).read_text(encoding="utf-8")
-        assert "Four-Tab Max Rule" in text, f"{rel}: four-tab rule missing"
-        assert "fewer than 4" in text, f"{rel}: no fewer-than-4 backfill wording"
+        assert "Tab Limit Rule" in text, f"{rel}: tab limit rule missing"
+        assert "fewer pending quizzes than the limit" in text, f"{rel}: no fewer-than-limit backfill wording"
         assert "next course" in text, f"{rel}: no next-course backfill wording"
         assert "EACH child course in its own browser tab simultaneously" not in text, (
             f"{rel}: old one-tab-per-course wording still present")

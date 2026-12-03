@@ -23,7 +23,7 @@ from quiz_pilot import mcp_server, telemetry
 def test_default_profile_is_full_23(monkeypatch):
     monkeypatch.delenv("AGENTIC_TOOL_PROFILE", raising=False)
     assert mcp_server.get_tool_profile() == "full"
-    assert len(mcp_server.active_tools()) == 24
+    assert len(mcp_server.active_tools()) == 26
 
 
 def test_quiz_profile_exposes_only_packet_tools(monkeypatch):
@@ -50,7 +50,7 @@ def test_course_and_specialist_profiles(monkeypatch):
 def test_unknown_profile_falls_back_to_full(monkeypatch):
     monkeypatch.setenv("AGENTIC_TOOL_PROFILE", "nonsense")
     assert mcp_server.get_tool_profile() == "full"
-    assert len(mcp_server.active_tools()) == 24
+    assert len(mcp_server.active_tools()) == 26
 
 
 def test_out_of_profile_call_refused_before_work(monkeypatch):

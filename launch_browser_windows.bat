@@ -90,7 +90,7 @@ curl -s -o nul http://127.0.0.1:9222/json/version && (
     exit /b 0
 )
 
-start "" /MAX "!BROWSER_EXE!" --remote-debugging-port=9222 --remote-allow-origins=* --user-data-dir="%USER_DIR%" --new-window --start-maximized --no-first-run --no-default-browser-check "%TARGET_URL%"
+start "" /MAX "!BROWSER_EXE!" --remote-debugging-port=9222 --remote-allow-origins=* --user-data-dir="%USER_DIR%" --new-window --start-maximized --no-first-run --no-default-browser-check --mute-audio --autoplay-policy=user-gesture-required "%TARGET_URL%"
 
 REM VERIFY: do not claim success blindly (the old version printed
 REM "started successfully" even when no window/process existed).

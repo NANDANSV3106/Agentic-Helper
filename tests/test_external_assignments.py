@@ -199,7 +199,7 @@ def test_run_in_wsl_truncates_long_output_tail_kept():
 
 def test_exec_command_tool_registered_and_profiled(monkeypatch):
     names = [t["name"] for t in mcp_server.TOOLS]
-    assert len(names) == len(set(names)) == 24
+    assert len(names) == len(set(names)) == 26
     assert "exec_command" in names
     schema = next(t for t in mcp_server.TOOLS if t["name"] == "exec_command")
     assert schema["inputSchema"]["required"] == ["command"]
@@ -311,7 +311,7 @@ def test_instruction_files_carry_parallel_programming_rule():
     for rel in INSTRUCTION_FILES:
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert "Parallel Programming Rule" in text, f"{rel}: parallel rule missing"
-        assert "4 tabs" in text, f"{rel}: no 4-tab wording"
+        assert "recommended number of tabs" in text, f"{rel}: no recommended-tab wording"
         assert "round-robin" in text, f"{rel}: no round-robin polling wording"
         assert "TIMEOUT" in text, f"{rel}: no TIMEOUT-means-grading wording"
         assert "no matter which courses" in text, f"{rel}: no cross-course wording"

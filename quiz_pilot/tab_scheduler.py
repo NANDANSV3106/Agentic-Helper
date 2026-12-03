@@ -15,7 +15,7 @@ from playwright.async_api import async_playwright, Page, Browser
 
 from quiz_pilot.lms_adapters import get_lms_adapter
 from quiz_pilot.attempt_protector import FastAttemptManager
-from quiz_pilot.browser_launcher import ensure_browser_visible_once
+from quiz_pilot.browser_launcher import ensure_browser_visible_once, new_page_without_raising, silence_media_on_browser
 
 logger = logging.getLogger("quiz_pilot.tab_scheduler")
 
@@ -46,9 +46,12 @@ class AsyncTabScheduler:
     """
     Asynchronous Concurrent Multi-Tab Scheduler for Autonomous Assessment Automation.
     """
-    def __init__(self, cdp_url: str = "http://127.0.0.1:9222", max_concurrency: int = 4):
+    def __init__(self, cdp_url: str = "http://127.0.0.1:9222", max_concurrency: Optional[int] = 4):
+        # Imported lazily: see CourseOrchestrator - a top-level import
+        # makes `python -m quiz_pilot.system_check` warn.
+        from quiz_pilot.system_check import resolve_max_concurrency
         self.cdp_url = cdp_url
-        self.max_concurrency = max_concurrency
+        self.max_concurrency = resolve_max_concurrency(max_concurrency)
         self.attempt_mgr = FastAttemptManager()
 
     @staticmethod
@@ -74,6 +77,7 @@ class AsyncTabScheduler:
         async with async_playwright() as p:
             try:
                 browser = await p.chromium.connect_over_cdp(self.cdp_url)
+                await silence_media_on_browser(browser)
             except Exception as e:
                 logger.error(f"CDP connection failed: {e}")
                 return []
@@ -329,6 +333,7 @@ class AsyncTabScheduler:
         async with async_playwright() as p:
             try:
                 browser = await p.chromium.connect_over_cdp(self.cdp_url)
+                await silence_media_on_browser(browser)
             except Exception as e:
                 return {"error": f"Failed to connect to browser on CDP {self.cdp_url}: {e}"}
 
@@ -385,6 +390,7 @@ class AsyncTabScheduler:
         async with async_playwright() as p:
             try:
                 browser = await p.chromium.connect_over_cdp(self.cdp_url)
+                await silence_media_on_browser(browser)
             except Exception as e:
                 return {"error": f"Failed to connect to browser on CDP {self.cdp_url}: {e}"}
 
@@ -393,7 +399,7 @@ class AsyncTabScheduler:
             # Open all tabs
             created_pages = []
             for url in urls:
-                page = await context.new_page()
+                page = await new_page_without_raising(context)
                 try:
                     await page.evaluate("(u) => window.location.href = u", url)
                 except Exception:
@@ -457,6 +463,7 @@ class AsyncTabScheduler:
         async with async_playwright() as p:
             try:
                 browser = await p.chromium.connect_over_cdp(self.cdp_url)
+                await silence_media_on_browser(browser)
             except Exception as e:
                 return {"error": f"Failed to connect to browser on CDP {self.cdp_url}: {e}"}
 
@@ -544,7 +551,7 @@ class AsyncTabScheduler:
 
 def solve_all_open_quizzes_sync(
     cdp_url: str = "http://127.0.0.1:9222",
-    max_concurrency: int = 4,
+    max_concurrency: Optional[int] = None,
     answer_generator: Optional[Callable] = None,
     auto_submit: bool = True
 ) -> Dict[str, Any]:
@@ -559,7 +566,7 @@ def solve_all_open_quizzes_sync(
 def open_and_solve_parallel_sync(
     urls: List[str],
     cdp_url: str = "http://127.0.0.1:9222",
-    max_concurrency: int = 4,
+    max_concurrency: Optional[int] = None,
     auto_submit: bool = True
 ) -> Dict[str, Any]:
     """Synchronous wrapper to open multiple URLs in tabs and solve them concurrently."""
@@ -572,7 +579,7 @@ def open_and_solve_parallel_sync(
 
 def smart_multiworker_sync(
     cdp_url: str = "http://127.0.0.1:9222",
-    max_concurrency: int = 4,
+    max_concurrency: Optional[int] = None,
     auto_submit: bool = True
 ) -> Dict[str, Any]:
     """Synchronous wrapper for smart_multiworker."""

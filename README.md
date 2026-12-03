@@ -1,7 +1,7 @@
 # Agentic-Helper 🚀
 
 > **Coursera assessment automation for autonomous AI agents — works on any Windows laptop, with or without WSL.**
-> Connect an AI coding agent (**Google Antigravity IDE**, **Cursor**, **Claude Code**, **OpenAI Codex**) to your live browser session to inspect, solve, and submit Coursera quizzes, programming assignments, and peer reviews — with the browser opening automatically, a 4-tab shared pool, and a C++ toolchain that sets itself up when the machine has none.
+> Connect an AI coding agent (**Google Antigravity IDE**, **Cursor**, **Claude Code**, **OpenAI Codex**) to your live browser session to inspect, solve, and submit Coursera quizzes, programming assignments, and peer reviews — with the browser opening automatically, a spec-sized shared pool (up to 8 tabs), and a C++ toolchain that sets itself up when the machine has none.
 
 [![GitHub License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-brightgreen.svg)](https://python.org)
@@ -51,7 +51,7 @@ Unlike generic vision-based AI browser tools that simulate slow mouse movements 
 
 1. **⚡ Sub-Second Speed & Direct API Solver**: Bypasses heavy single-page application rendering, submitting answers directly via Coursera REST API or atomic CDP DOM fills.
 2. **🧭 Autonomous Syllabus Crawler**: 1-click zero-touch discovery of all modules, pending quizzes, programming tasks, and peer reviews without human turn-by-turn prompts.
-3. **🗂️ Shared 4-Tab Pool**: Never more than 4 tabs; one course at a time, with free tabs backfilled from the next course so all 4 stay busy whenever work exists.
+3. **🗂️ Shared Pool (spec-sized)**: Never more than the system_check recommendation (at most 8 tabs); one course at a time, with free tabs backfilled from the next course so the recommended number stay busy whenever work exists.
 4. **🎓 Specialization Runner**: Feed an entire specialization; completion is counted by verification (re-checking the specialization page until no pending items remain), not by attempts.
 5. **💻 Programming Assignment Engine**: Browser-upload flow (inspect → write code → submit → poll autograder) plus external assignments (C++ CLI submission, Mininet/POX) driven through `exec_command`.
 6. **🔧 No-WSL Backend & Portable Toolchain**: Works on laptops with no WSL and no compiler. The native Windows backend runs commands via Git Bash/PowerShell, and a portable MinGW toolchain downloads itself into `.tools/` when no compiler is found — no admin, no system changes.
@@ -74,7 +74,7 @@ flowchart TD
         Crawler --> Plan["Pending Execution Queue (Quizzes, Code, Peer Tasks)"]
     end
 
-    subgraph Workers ["2. Shared 4-Tab Pool (max 4 tabs, one course at a time)"]
+    subgraph Workers ["2. Shared Pool (max 8 tabs, one course at a time)"]
         Plan --> Scheduler["AsyncTabScheduler (Bounded Semaphores)"]
         Scheduler --> Tab1["Worker Tab 1"]
         Scheduler --> Tab2["Worker Tab 2"]
@@ -144,11 +144,11 @@ flowchart TD
 
 ## 🗂️ Four-Tab Pool & Specialization Worker
 
-Agentic-Helper runs a **shared 4-tab pool** (`AsyncTabScheduler` / `auto_complete_specialization`). It **NEVER runs sequentially in a single tab, and NEVER opens more than 4 tabs**:
-- **One course at a time**: fill all 4 tabs with that course's pending quizzes (if it has fewer than 4, run them all together).
-- **Backfill**: if a course has fewer than 4 pending quizzes, the next course's quizzes fill the free tabs so 4 tabs stay busy whenever work exists.
+Agentic-Helper runs a **shared pool** (`AsyncTabScheduler` / `auto_complete_specialization`). It **NEVER runs sequentially in a single tab, and NEVER opens more than the recommended number of tabs (at most 8)**:
+- **One course at a time**: fill all the recommended tabs with that course's pending quizzes (if it has fewer, run them all together).
+- **Backfill**: if a course has fewer pending quizzes than the limit, the next course's quizzes fill the free tabs so the recommended number stay busy whenever work exists.
 - **One global queue** (course-major order) feeds the one shared pool; same-named quizzes in different courses never share outcome/memory state (titles are qualified per course).
-- **Already Open Tabs**: Automatically processes and solves all open assessment tabs simultaneously, within the 4-tab cap.
+- **Already Open Tabs**: Automatically processes and solves all open assessment tabs simultaneously, within the tab cap.
 
 ```bash
 # 1. Automatic smart multiworker (auto-detects specialization child courses or course modules):
@@ -222,7 +222,7 @@ agentic-helper complete-reviews --count 4
 
 ## 🔌 AI Agent Integration (MCP Protocol)
 
-Agentic-Helper includes a native **Model Context Protocol (MCP)** server for **Antigravity IDE**, **Cursor**, and **Claude Desktop**. **24 tools:**
+Agentic-Helper includes a native **Model Context Protocol (MCP)** server for **Antigravity IDE**, **Cursor**, and **Claude Desktop**. **26 tools:**
 
 | Tool Name | Description |
 | :--- | :--- |
@@ -238,7 +238,7 @@ Agentic-Helper includes a native **Model Context Protocol (MCP)** server for **A
 | `apply_packet` | Merges agent answers with locked answers, enforces the floor, fills, submits, records feedback. |
 | `solve_multicast` | Simulates FIFO and Causal multicast ordering queues. |
 | `solve_diagram` | Sub-second diagram & network topology solver (Fat-Tree, Clos, Spacetime). |
-| `smart_multiworker` | Shared-pool multi-tab solver (4-tab max). |
+| `smart_multiworker` | Shared-pool multi-tab solver (spec-sized tab limit, at most 8). |
 | `open_and_solve_parallel` | Opens multiple URLs in separate tabs and solves them concurrently. |
 | `inspect_programming_task` | Scrapes task instructions, starter code links, and upload dropzones. |
 | `submit_code_file` | Attaches solution file to LMS dropzone, signs honor code, submits. (Browser uploads only.) |
@@ -249,7 +249,9 @@ Agentic-Helper includes a native **Model Context Protocol (MCP)** server for **A
 | `auto_solve_current_assignment` | Universal dispatcher: detects Quiz vs Programming vs Peer Review on the active page. |
 | `crawl_syllabus` | Crawls syllabus table: status of all quizzes, programming tasks, peer reviews. |
 | `auto_complete_entire_course` | 1-click zero-touch solver for a whole course. |
-| `auto_complete_specialization` | Crawls a specialization and executes courses via the shared 4-tab pool. |
+| `auto_complete_specialization` | Crawls a specialization and executes courses via the shared pool. |
+| `logout` | Logs the browser out of Coursera (verified; cookie-clear fallback) for account switching. |
+| `auto_complete_courses` | Completes several independent course links in one run via the shared pool. |
 
 ### Configuration:
 * **Antigravity IDE**: Included out-of-the-box via workspace `.gemini/settings.json`.

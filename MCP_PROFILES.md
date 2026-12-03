@@ -2,7 +2,7 @@
 
 ## Why
 
-The MCP server exposes 24 tools. Every tool schema sits in the host
+The MCP server exposes 26 tools. Every tool schema sits in the host
 agent's context for the whole session, even for a plain quiz run that
 only ever calls 4 of them. Tool profiles let each task load only its
 own tools. Telemetry then measures whether any of this actually helps.
@@ -14,11 +14,11 @@ Set `AGENTIC_TOOL_PROFILE` in the MCP server's environment:
 | Profile | Tools | Use for |
 |---|---|---|
 | `quiz` (4) | `launch_browser`, `prepare_packet`, `apply_packet`, `get_feedback` | A single quiz — the normal Host-Packet flow |
-| `course` (9) | quiz set + `crawl_syllabus`, `smart_multiworker`, `open_and_solve_parallel`, `auto_complete_entire_course`, `auto_complete_specialization` | Whole courses / specializations |
+| `course` (11) | quiz set + `crawl_syllabus`, `smart_multiworker`, `open_and_solve_parallel`, `auto_complete_entire_course`, `auto_complete_specialization`, `auto_complete_courses`, `logout` | Whole courses / specializations / multiple links, incl. account switching |
 | `programming` (6) | `launch_browser`, `inspect_programming_task`, `submit_code_file`, `poll_autograder_results`, `auto_solve_current_assignment`, `exec_command` | Programming assignments |
 | `peer` (4) | `launch_browser`, `submit_peer_assignment`, `complete_peer_reviews`, `auto_solve_current_assignment` | Peer-graded assignments |
 | `solvers` (2) | `solve_multicast`, `solve_diagram` | Local deterministic solvers only |
-| `full` (23, default) | everything | Manual / mixed work — behaviour unchanged when the variable is unset |
+| `full` (26, default) | everything | Manual / mixed work — behaviour unchanged when the variable is unset |
 
 Calls to a tool outside the active profile are refused with an error
 naming the profile to restart with — nothing runs silently.

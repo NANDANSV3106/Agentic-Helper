@@ -23,7 +23,8 @@ from quiz_pilot.lms_adapters import get_lms_adapter
 from quiz_pilot.attempt_protector import FastAttemptManager
 from quiz_pilot.graph_solvers import MulticastSimulator, LamportVectorClockSolver
 from quiz_pilot.diagram_parser import LocalDiagramParser
-from quiz_pilot.browser_launcher import launch_browser
+from quiz_pilot.browser_launcher import launch_browser, new_page_without_raising, silence_media_on_browser
+from quiz_pilot.session_manager import logout_coursera
 from quiz_pilot.tab_scheduler import AsyncTabScheduler
 from quiz_pilot.programming_solver import ProgrammingAssignmentManager
 from quiz_pilot import exec_backend
@@ -74,7 +75,7 @@ TOOL_PROFILES = {
     "quiz": ["launch_browser", "prepare_packet", "apply_packet", "get_feedback"],
     "course": ["launch_browser", "prepare_packet", "apply_packet", "get_feedback",
                "crawl_syllabus", "smart_multiworker", "open_and_solve_parallel",
-               "auto_complete_entire_course", "auto_complete_specialization"],
+               "auto_complete_entire_course", "auto_complete_specialization", "auto_complete_courses", "logout"],
     "programming": ["launch_browser", "inspect_programming_task", "submit_code_file",
                     "poll_autograder_results", "auto_solve_current_assignment", "exec_command"],
     "peer": ["launch_browser", "submit_peer_assignment", "complete_peer_reviews",
@@ -329,8 +330,7 @@ TOOLS = [
                 },
                 "max_concurrency": {
                     "type": "integer",
-                    "description": "Maximum number of parallel workers (default: 4)",
-                    "default": 4
+                    "description": "Maximum number of parallel workers (omit for auto: picked from this machine's CPU and RAM, up to 8)"
                 },
                 "auto_submit": {
                     "type": "boolean",
@@ -556,8 +556,7 @@ TOOLS = [
                 },
                 "max_concurrency": {
                     "type": "integer",
-                    "description": "Maximum parallel tab workers (default: 4)",
-                    "default": 4
+                    "description": "Maximum parallel tab workers (omit for auto: picked from this machine's CPU and RAM, up to 8)"
                 },
                 "prefer_direct_api": {
                     "type": "boolean",
@@ -589,8 +588,7 @@ TOOLS = [
                 },
                 "max_concurrency": {
                     "type": "integer",
-                    "description": "Max parallel workers (default: 4)",
-                    "default": 4
+                    "description": "Max parallel workers (omit for auto: picked from this machine's CPU and RAM, up to 8)"
                 },
                 "cdp_url": {
                     "type": "string",
@@ -599,6 +597,37 @@ TOOLS = [
                 }
             },
             "required": ["specialization_url"]
+        }
+    },
+    {
+        "name": "logout",
+        "description": "Logs the browser out of Coursera (profile menu Log out, verified on the page; falls back to clearing Coursera cookies). Use after a course completes when the user agrees to log out, or before the next account logs in. Never handles passwords - the user logs in themselves.",
+        "inputSchema": {"type": "object", "properties": {
+            "tab_keyword": {"type": "string", "description": "Optional keyword to pick the Coursera tab to log out from"}
+        }}
+    },
+    {
+        "name": "auto_complete_courses",
+        "description": "Completes several independent course links in one run: pass every course URL the user gave and all of them are done through one shared pool (tabs stay busy across course boundaries). Use when the user gives more than one course link.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "course_urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "All course URLs to complete, in the user's order"
+                },
+                "max_concurrency": {
+                    "type": "integer",
+                    "description": "Max parallel workers (omit for auto: picked from this machine's CPU and RAM, up to 8)"
+                },
+                "cdp_url": {
+                    "type": "string",
+                    "description": "CDP URL (default: http://127.0.0.1:9222)",
+                    "default": "http://127.0.0.1:9222"
+                }
+            },
+            "required": ["course_urls"]
         }
     }
 ]
@@ -782,7 +811,7 @@ async def _handle_call_tool_impl(name: str, arguments: Dict[str, Any]) -> Dict[s
         return {"content": [{"type": "text", "text": _compact(tabs)}]}
 
     if name in ("solve_parallel_quizzes", "smart_multiworker"):
-        concurrency = int(arguments.get("concurrency") or arguments.get("max_concurrency") or 4)
+        concurrency = arguments.get("concurrency") or arguments.get("max_concurrency")
         auto_sub = arguments.get("auto_submit", True)
         scheduler = AsyncTabScheduler(cdp_url=cdp_url, max_concurrency=concurrency)
         batch_results = await scheduler.smart_multiworker(auto_submit=auto_sub)
@@ -790,7 +819,7 @@ async def _handle_call_tool_impl(name: str, arguments: Dict[str, Any]) -> Dict[s
 
     if name == "open_and_solve_parallel":
         urls = arguments["urls"]
-        concurrency = int(arguments.get("max_concurrency", 4))
+        concurrency = arguments.get("max_concurrency")
         auto_sub = arguments.get("auto_submit", True)
         scheduler = AsyncTabScheduler(cdp_url=cdp_url, max_concurrency=concurrency)
         batch_results = await scheduler.open_and_solve_parallel(urls=urls, auto_submit=auto_sub)
@@ -830,9 +859,23 @@ async def _handle_call_tool_impl(name: str, arguments: Dict[str, Any]) -> Dict[s
         )
         return {"content": [{"type": "text", "text": _compact(res)}]}
 
+    if name == "logout":
+        async with async_playwright() as p:
+            browser = await p.chromium.connect_over_cdp(cdp_url)
+            await silence_media_on_browser(browser)
+            page = await find_assessment_page(browser, arguments.get("tab_keyword"))
+            if not page:
+                # Any Coursera tab works for a logout; open one if needed.
+                context = browser.contexts[0] if browser.contexts else await browser.new_context()
+                page = await new_page_without_raising(context)
+                await page.goto("https://www.coursera.org", wait_until="domcontentloaded")
+            res = await logout_coursera(page)
+            return {"content": [{"type": "text", "text": _compact(res)}]}
+
     if name == "submit_peer_assignment":
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(cdp_url)
+            await silence_media_on_browser(browser)
             page = await find_assessment_page(browser, arguments.get("tab_keyword"))
             if not page:
                 return {"isError": True, "content": [{"type": "text", "text": "No assessment page found."}]}
@@ -847,6 +890,7 @@ async def _handle_call_tool_impl(name: str, arguments: Dict[str, Any]) -> Dict[s
     if name == "complete_peer_reviews":
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(cdp_url)
+            await silence_media_on_browser(browser)
             page = await find_assessment_page(browser, arguments.get("tab_keyword"))
             if not page:
                 return {"isError": True, "content": [{"type": "text", "text": "No assessment page found."}]}
@@ -858,6 +902,7 @@ async def _handle_call_tool_impl(name: str, arguments: Dict[str, Any]) -> Dict[s
     if name == "auto_solve_current_assignment":
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(cdp_url)
+            await silence_media_on_browser(browser)
             page = await find_assessment_page(browser, arguments.get("tab_keyword"))
             if not page:
                 return {"isError": True, "content": [{"type": "text", "text": "No assessment page found."}]}
@@ -887,6 +932,7 @@ async def _handle_call_tool_impl(name: str, arguments: Dict[str, Any]) -> Dict[s
     if name == "crawl_syllabus":
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(cdp_url)
+            await silence_media_on_browser(browser)
             page = await find_assessment_page(browser)
             if not page:
                 return {"isError": True, "content": [{"type": "text", "text": "No assessment page found."}]}
@@ -895,7 +941,7 @@ async def _handle_call_tool_impl(name: str, arguments: Dict[str, Any]) -> Dict[s
             return {"content": [{"type": "text", "text": _compact(res)}]}
 
     if name == "auto_complete_entire_course":
-        concurrency = int(arguments.get("max_concurrency", 4))
+        concurrency = arguments.get("max_concurrency")
         pref_direct = arguments.get("prefer_direct_api", True)
         orchestrator = CourseOrchestrator(cdp_url=cdp_url, max_concurrency=concurrency)
         res = await orchestrator.auto_complete_course(
@@ -907,11 +953,21 @@ async def _handle_call_tool_impl(name: str, arguments: Dict[str, Any]) -> Dict[s
     if name == "auto_complete_specialization":
         spec_url = arguments["specialization_url"]
         max_c = arguments.get("max_courses")
-        concurrency = int(arguments.get("max_concurrency", 4))
+        concurrency = arguments.get("max_concurrency")
         orchestrator = CourseOrchestrator(cdp_url=cdp_url, max_concurrency=concurrency)
         res = await orchestrator.auto_complete_specialization(
             spec_url=spec_url,
             max_courses=max_c
+        )
+        return {"content": [{"type": "text", "text": _compact(res)}]}
+
+    if name == "auto_complete_courses":
+        concurrency = arguments.get("max_concurrency")
+        pref_direct = arguments.get("prefer_direct_api", True)
+        orchestrator = CourseOrchestrator(cdp_url=cdp_url, max_concurrency=concurrency)
+        res = await orchestrator.auto_complete_courses(
+            course_urls=arguments["course_urls"],
+            prefer_direct_api=pref_direct
         )
         return {"content": [{"type": "text", "text": _compact(res)}]}
 
@@ -929,6 +985,7 @@ async def _handle_call_tool_impl(name: str, arguments: Dict[str, Any]) -> Dict[s
     async with async_playwright() as p:
         try:
             browser = await p.chromium.connect_over_cdp(cdp_url)
+            await silence_media_on_browser(browser)
         except Exception as e:
             return {"isError": True, "content": [{"type": "text", "text": f"CDP Connection failed: {e}. Ensure browser launched with --remote-debugging-port=9222"}]}
 
@@ -1198,4 +1255,12 @@ def run_mcp_server():
 
 
 if __name__ == "__main__":
-    run_mcp_server()
+    if "--list-tools" in sys.argv:
+        # One-command health check: proves the server code loads and
+        # lists its tools without starting the stdio loop.
+        names = [tool["name"] for tool in active_tools()]
+        print(f"agentic-helper MCP server OK - {len(names)} tools:")
+        for _n in names:
+            print(f"  {_n}")
+    else:
+        run_mcp_server()

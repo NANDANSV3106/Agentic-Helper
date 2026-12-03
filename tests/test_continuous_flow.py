@@ -392,10 +392,10 @@ def test_spec_reuses_worker_tabs_across_passes(monkeypatch, tmp_path):
     assert out["details"][1]["peak_tabs"] == 4
 
 
-def test_four_tabs_always_rule_in_all_instruction_files():
+def test_tabs_always_busy_rule_in_all_instruction_files():
     for rel in INSTRUCTION_FILES:
         text = (ROOT / rel).read_text(encoding="utf-8")
-        assert "Four Tabs Always" in text, rel
+        assert "Tabs Always Busy" in text, rel
         assert "mixed kinds across tabs is expected" in text, rel
         assert "never raise the window" in text, rel
 
@@ -506,3 +506,11 @@ def test_do_not_disturb_rule_in_all_instruction_files():
         assert "Do Not Disturb Rule" in text, rel
         assert "it stays minimized" in text, rel
         assert "the user never opens a link" in text, rel
+
+
+def test_capstone_project_rule_in_all_instruction_files():
+    for rel in INSTRUCTION_FILES:
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "Capstone Project Rule" in text, rel
+        assert "never invent a video URL" in text, rel
+        assert "real results" in text, rel

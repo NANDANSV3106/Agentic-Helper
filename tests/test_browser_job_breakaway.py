@@ -64,6 +64,11 @@ def _run_launch(monkeypatch, popen_behaviour):
         return object()
 
     monkeypatch.setattr(bl.subprocess, "Popen", fake_popen)
+    # WMI sits between breakaway and the plain spawn since 2026-12-03;
+    # fake it unavailable here so this harness keeps exercising the
+    # plain-spawn path (WMI-first is covered in test_wmi_launch.py).
+    # (subprocess.run would otherwise call the faked Popen.)
+    monkeypatch.setattr(bl, "_launch_via_wmi", lambda cmd: False)
     ok, msg = bl.launch_browser(url="https://www.coursera.org", port=9222)
     return ok, msg, calls
 

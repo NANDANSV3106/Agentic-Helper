@@ -14,6 +14,7 @@ from rich.table import Table
 
 from quiz_pilot.cdp_client import CDPQuizClient
 from quiz_pilot.server import start_server
+from quiz_pilot.browser_launcher import new_page_without_raising
 
 console = Console()
 BRIDGE_BASE = "http://127.0.0.1:8765"
@@ -349,7 +350,7 @@ def cmd_solve_all(args):
     from quiz_pilot.tab_scheduler import solve_all_open_quizzes_sync, open_and_solve_parallel_sync, smart_multiworker_sync
     urls = getattr(args, "urls", [])
     if urls:
-        console.print(f"[bold cyan]🚀 Opening {len(urls)} URLs in background tabs and running parallel workers (Max Concurrency: {args.concurrency})...[/bold cyan]")
+        console.print(f"[bold cyan]🚀 Opening {len(urls)} URLs in background tabs and running parallel workers (Max Concurrency: {args.concurrency if args.concurrency is not None else 'auto (CPU+RAM)'})...[/bold cyan]")
         res = open_and_solve_parallel_sync(urls=urls, cdp_url=f"http://127.0.0.1:{args.port}", max_concurrency=args.concurrency)
     else:
         console.print(f"[bold cyan]🚀 Starting Smart Multi-Tab Worker Engine (Max Concurrency: {args.concurrency})...[/bold cyan]")
@@ -459,7 +460,7 @@ def cmd_crawl_syllabus(args):
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(f"http://127.0.0.1:{args.port}")
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
-            page = context.pages[0] if context.pages else await context.new_page()
+            page = context.pages[0] if context.pages else await new_page_without_raising(context)
             if not page:
                 console.print("[bold red]No browser page found.[/bold red]")
                 return
@@ -577,7 +578,7 @@ def main():
     # solve-all
     p_sall = subparsers.add_parser("solve-all", aliases=["multiworker"], help="Concurrently solve open assessment tabs or open given URLs in parallel")
     p_sall.add_argument("urls", nargs="*", help="Optional list of course/quiz URLs to open in tabs and solve")
-    p_sall.add_argument("--concurrency", type=int, default=4, help="Max parallel workers")
+    p_sall.add_argument("--concurrency", type=int, default=None, help="Max parallel workers (omit for auto: CPU+RAM decide, up to 8)")
     p_sall.add_argument("--port", type=int, default=9222)
     p_sall.set_defaults(func=cmd_solve_all)
 
@@ -629,7 +630,7 @@ def main():
     # auto-course
     p_acourse = subparsers.add_parser("auto-course", help="Autonomously crawl, solve, and submit an entire course")
     p_acourse.add_argument("course", type=str, help="Course slug or URL")
-    p_acourse.add_argument("--concurrency", type=int, default=4, help="Max parallel workers")
+    p_acourse.add_argument("--concurrency", type=int, default=None, help="Max parallel workers (omit for auto: CPU+RAM decide, up to 8)")
     p_acourse.add_argument("--no-api", action="store_true", help="Disable direct REST API and use DOM only")
     p_acourse.add_argument("--port", type=int, default=9222)
     p_acourse.set_defaults(func=cmd_auto_course)

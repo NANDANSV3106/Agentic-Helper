@@ -20,7 +20,7 @@ from quiz_pilot.peer_review_solver import PeerReviewManager
 from quiz_pilot.programming_solver import ProgrammingAssignmentManager
 from quiz_pilot.lms_adapters import get_lms_adapter
 from quiz_pilot.attempt_protector import FastAttemptManager
-from quiz_pilot.browser_launcher import ensure_browser_visible_once
+from quiz_pilot.browser_launcher import ensure_browser_visible_once, new_page_without_raising, silence_media_on_browser
 
 async def _dedicated_page(context, url_hint: str):
     """Returns a page this orchestrator may safely navigate: an existing page
@@ -35,7 +35,7 @@ async def _dedicated_page(context, url_hint: str):
                 return pg
         except Exception:
             pass
-    return await context.new_page()
+    return await new_page_without_raising(context)
 
 
 def _unknown_details(questions, unknown_indices):
@@ -112,9 +112,13 @@ async def _loop_until_complete(items, run_one, verify_one, max_passes: int = 3):
 class CourseOrchestrator:
     """End-to-end autonomous course execution engine."""
 
-    def __init__(self, cdp_url: str = "http://127.0.0.1:9222", max_concurrency: int = 4):
+    def __init__(self, cdp_url: str = "http://127.0.0.1:9222", max_concurrency: Optional[int] = 4):
+        # Imported lazily: a top-level import would put system_check in
+        # sys.modules when the quiz_pilot package loads, and then
+        # `python -m quiz_pilot.system_check` warns about it.
+        from quiz_pilot.system_check import resolve_max_concurrency
         self.cdp_url = cdp_url
-        self.max_concurrency = max_concurrency
+        self.max_concurrency = resolve_max_concurrency(max_concurrency)
         self.attempt_mgr = FastAttemptManager()
         # Attempt policy registry, per quiz, for THIS run (across courses
         # and specialization passes): {"attempts": n, "passed": bool}.
@@ -471,7 +475,7 @@ class CourseOrchestrator:
                 return []
             num_workers = min(self.max_concurrency, len(batch_items))
             for _ in range(max(0, num_workers - len(worker_pages))):
-                worker_pages.append(await context.new_page())
+                worker_pages.append(await new_page_without_raising(context))
             active = worker_pages[:num_workers]
             in_flight = {"n": 0}
             peak = {"n": 0}
@@ -518,7 +522,7 @@ class CourseOrchestrator:
                             await w_page.close()
                         except Exception:
                             pass
-                        w_page = await context.new_page()
+                        w_page = await new_page_without_raising(context)
                         worker_pages[idx] = w_page
                 return w_res
 
@@ -624,6 +628,7 @@ class CourseOrchestrator:
         ensure_browser_visible_once()
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(self.cdp_url)
+            await silence_media_on_browser(browser)
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
             page = await _dedicated_page(context, course_url)
 
@@ -702,8 +707,7 @@ class CourseOrchestrator:
         prefer_direct_api: bool = True
     ) -> Dict[str, Any]:
         """
-        Completes a Specialization with ONE shared worker pool (four-tab
-        max, the user default): pending items from every targeted course
+        Completes a Specialization with ONE shared worker pool (the spec-sized tab limit): pending items from every targeted course
         are queued course-by-course, and at most max_concurrency tabs
         work the queue, so a course with fewer than max_concurrency
         pending items backfills its free tabs from the next course
@@ -714,6 +718,7 @@ class CourseOrchestrator:
         ensure_browser_visible_once()
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(self.cdp_url)
+            await silence_media_on_browser(browser)
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
             page = await _dedicated_page(context, spec_url)
 
@@ -724,130 +729,196 @@ class CourseOrchestrator:
 
             target_courses = all_courses[:max_courses] if max_courses else all_courses
 
-            direct_api = None
-            if prefer_direct_api:
+            result = await self._complete_course_list(
+                context, page, target_courses, prefer_direct_api
+            )
+            result["specialization"] = spec_url
+            result["total_courses_in_spec"] = len(all_courses)
+            return result
+
+    async def _complete_course_list(
+        self,
+        context,
+        page,
+        target_courses,
+        prefer_direct_api: bool = True
+    ) -> Dict[str, Any]:
+        """Shared pass machinery for specialization and multi-link
+        runs: one course-major queue, one shared pool, verify passes
+        until every course verifies complete or a pass makes no
+        progress. A course whose crawl fails records its error and
+        never blocks the others."""
+        direct_api = None
+        if prefer_direct_api:
+            try:
+                direct_api = await CourseraDirectAPI.from_page(page)
+            except Exception:
+                direct_api = None
+
+        # VERIFY each course from its own assignments page: a course only
+        # counts as complete when its execution plan (incomplete items) is
+        # empty. "Attempted" is not "completed".
+        crawler = SyllabusCrawler(page=page)
+        verify_crawler = SyllabusCrawler(page=page)
+
+        async def verify_course(c_info):
+            plan = await verify_crawler.crawl_course_assignments(c_info["url"])
+            return (
+                len(plan.get("execution_plan", [])) == 0,
+                plan.get("course_slug") or "",
+            )
+
+        # Slugs of courses that verified complete, keyed by course URL,
+        # so their cache can be purged at the end (course-only, never
+        # the whole cache - other courses may still be in progress).
+        verified_slugs = {}
+
+        # NOTE: no purge_all() here - other runs may share the same cache
+        # directory. Cleanup is explicit, per-quiz, or per verified-
+        # complete course only (purge_course_cache at the end).
+        #
+        # ONE global queue per pass, course-major order: every remaining
+        # course's pending items are gathered in course order, then a
+        # single pool of at most max_concurrency tabs works the queue.
+        # Titles are qualified with the course slug ('Title [slug]', the
+        # same convention the MCP server uses for quiz memory) so two
+        # courses with an identically named quiz never share outcome or
+        # memory state.
+        remaining = list(target_courses)
+        # Worker tabs live for the WHOLE run (2026-11-27): the
+        # pool reuses them across passes instead of closing and
+        # reopening them every pass. Closed once, at the very end
+        # below.
+        pool_pages = [page]
+        all_details = []
+        auto_enrolled = []
+        course_errors = {}
+        passes = 0
+        prev_remaining = None
+        while remaining and passes < 3:
+            passes += 1
+            locked_held = 0
+            queued = []
+            for c_info in remaining:
                 try:
-                    direct_api = await CourseraDirectAPI.from_page(page)
-                except Exception:
-                    direct_api = None
-
-            # VERIFY each course from its own assignments page: a course only
-            # counts as complete when its execution plan (incomplete items) is
-            # empty. "Attempted" is not "completed".
-            verify_crawler = SyllabusCrawler(page=page)
-
-            async def verify_course(c_info):
-                plan = await verify_crawler.crawl_course_assignments(c_info["url"])
-                return (
-                    len(plan.get("execution_plan", [])) == 0,
-                    plan.get("course_slug") or "",
-                )
-
-            # Slugs of courses that verified complete, keyed by course URL,
-            # so their cache can be purged at the end (course-only, never
-            # the whole cache - other courses may still be in progress).
-            verified_slugs = {}
-
-            # NOTE: no purge_all() here - other runs may share the same cache
-            # directory. Cleanup is explicit, per-quiz, or per verified-
-            # complete course only (purge_course_cache at the end).
-            #
-            # ONE global queue per pass, course-major order: every remaining
-            # course's pending items are gathered in course order, then a
-            # single pool of at most max_concurrency tabs works the queue.
-            # Titles are qualified with the course slug ('Title [slug]', the
-            # same convention the MCP server uses for quiz memory) so two
-            # courses with an identically named quiz never share outcome or
-            # memory state.
-            remaining = list(target_courses)
-            # Worker tabs live for the WHOLE run (2026-11-27): the
-            # pool reuses them across passes instead of closing and
-            # reopening them every pass. Closed once, at the very end
-            # below.
-            pool_pages = [page]
-            all_details = []
-            auto_enrolled = []
-            passes = 0
-            prev_remaining = None
-            while remaining and passes < 3:
-                passes += 1
-                locked_held = 0
-                queued = []
-                for c_info in remaining:
                     plan = await crawler.crawl_course_assignments(c_info["url"])
-                    slug = plan.get("course_slug") or ""
-                    if plan.get("enrolled"):
-                        auto_enrolled.append(slug)
-                    for it in plan.get("execution_plan", []):
-                        if it.get("locked"):
-                            # Order only if locked: a locked item waits
-                            # for a later pass, after its prerequisite
-                            # passes and the crawl shows it unlocked.
-                            # It never takes a pool slot ahead of free work.
-                            locked_held += 1
-                            continue
-                        title = it.get("title", "")
-                        if slug and not title.endswith(f"[{slug}]"):
-                            it["title"] = f"{title} [{slug}]"
-                        it["_course_url"] = c_info["url"]
-                        it["_course_title"] = c_info.get("title")
-                        queued.append(it)
-                if queued:
-                    self._last_pool_peak = 0
-                    results = await self._solve_items_with_pool(
-                        context, page, queued, direct_api, worker_pages=pool_pages
-                    )
-                    all_details.append({
-                        "pass": passes,
-                        "locked_held": locked_held,
-                        "peak_tabs": self._last_pool_peak,
-                        "courses_attempted": [c.get("title") for c in remaining],
-                        "items": results,
-                    })
-                still = []
-                for c_info in remaining:
-                    try:
-                        done, slug = await verify_course(c_info)
-                    except Exception:
-                        done, slug = False, ""
-                    if done and slug:
-                        verified_slugs[c_info.get("url")] = slug
-                    if not done:
-                        still.append(c_info)
-                if prev_remaining is not None and len(still) >= prev_remaining:
-                    remaining = still
-                    break  # a full pass made no progress - report honestly, do not spin
-                prev_remaining = len(still)
-                remaining = still
-
-            for _wp in pool_pages[1:]:
+                except Exception as e:
+                    # One bad link must not kill the others (multi-
+                    # link runs): record it and move on - the course
+                    # stays in remaining and reports incomplete.
+                    course_errors[c_info.get("url")] = str(e)
+                    continue
+                slug = plan.get("course_slug") or ""
+                if plan.get("enrolled"):
+                    auto_enrolled.append(slug)
+                for it in plan.get("execution_plan", []):
+                    if it.get("locked"):
+                        # Order only if locked: a locked item waits
+                        # for a later pass, after its prerequisite
+                        # passes and the crawl shows it unlocked.
+                        # It never takes a pool slot ahead of free work.
+                        locked_held += 1
+                        continue
+                    title = it.get("title", "")
+                    if slug and not title.endswith(f"[{slug}]"):
+                        it["title"] = f"{title} [{slug}]"
+                    it["_course_url"] = c_info["url"]
+                    it["_course_title"] = c_info.get("title")
+                    queued.append(it)
+            if queued:
+                self._last_pool_peak = 0
+                results = await self._solve_items_with_pool(
+                    context, page, queued, direct_api, worker_pages=pool_pages
+                )
+                all_details.append({
+                    "pass": passes,
+                    "locked_held": locked_held,
+                    "peak_tabs": self._last_pool_peak,
+                    "courses_attempted": [c.get("title") for c in remaining],
+                    "items": results,
+                })
+            still = []
+            for c_info in remaining:
                 try:
-                    await _wp.close()
+                    done, slug = await verify_course(c_info)
                 except Exception:
-                    pass
-            completed = [c for c in target_courses if c not in remaining]
-            cache_purged = {}
-            for c in completed:
-                slug = verified_slugs.get(c.get("url"))
-                purged = self._purge_verified_course_cache(slug, True)
-                if purged is not None:
-                    cache_purged[slug] = purged
-            # All temp files go only when the WHOLE specialization
-            # verifies complete (2026-11-27). Anything remaining keeps
-            # its cache for the retry.
-            temp_files_removed = self._purge_all_temp_after_completion(not remaining)
-            return {
-                "specialization": spec_url,
-                "status": "completed" if not remaining else "incomplete",
-                "total_courses_in_spec": len(all_courses),
-                "courses_completed": len(completed),
-                "remaining_courses": [
-                    {"title": c.get("title"), "url": c.get("url")}
-                    for c in remaining
-                ],
-                "passes": passes,
-                "details": all_details,
-                "auto_enrolled": auto_enrolled,
-                "cache_purged": cache_purged,
-                "temp_files_removed": temp_files_removed,
-            }
+                    done, slug = False, ""
+                if done and slug:
+                    verified_slugs[c_info.get("url")] = slug
+                if not done:
+                    still.append(c_info)
+            if prev_remaining is not None and len(still) >= prev_remaining:
+                remaining = still
+                break  # a full pass made no progress - report honestly, do not spin
+            prev_remaining = len(still)
+            remaining = still
+
+        for _wp in pool_pages[1:]:
+            try:
+                await _wp.close()
+            except Exception:
+                pass
+        completed = [c for c in target_courses if c not in remaining]
+        cache_purged = {}
+        for c in completed:
+            slug = verified_slugs.get(c.get("url"))
+            purged = self._purge_verified_course_cache(slug, True)
+            if purged is not None:
+                cache_purged[slug] = purged
+        # All temp files go only when the WHOLE specialization
+        # verifies complete (2026-11-27). Anything remaining keeps
+        # its cache for the retry.
+        temp_files_removed = self._purge_all_temp_after_completion(not remaining)
+        peak_tabs = max((d.get("peak_tabs", 0) for d in all_details), default=0)
+        return {
+            "status": "completed" if not remaining else "incomplete",
+            "courses_completed": len(completed),
+            "remaining_courses": [
+                {"title": c.get("title"), "url": c.get("url")}
+                for c in remaining
+            ],
+            "passes": passes,
+            "peak_tabs": peak_tabs,
+            "details": all_details,
+            "auto_enrolled": auto_enrolled,
+            "course_errors": course_errors,
+            "cache_purged": cache_purged,
+            "temp_files_removed": temp_files_removed,
+        }
+
+    async def auto_complete_courses(
+        self,
+        course_urls: List[str],
+        prefer_direct_api: bool = True
+    ) -> Dict[str, Any]:
+        """
+        Completes several independent course links in ONE run
+        (2026-12-03): the user gives more than one course link and
+        all of them get done - one shared pool, one course-major
+        queue, so tabs stay busy across course boundaries exactly
+        like a specialization run. Duplicate links run once. A bad
+        link reports its error and never blocks the others.
+        """
+        urls = []
+        seen = set()
+        for u in course_urls or []:
+            u = (u or "").strip()
+            if u and u not in seen:
+                seen.add(u)
+                urls.append(u)
+        if not urls:
+            return {"error": "No course URLs given"}
+        ensure_browser_visible_once()
+        async with async_playwright() as p:
+            browser = await p.chromium.connect_over_cdp(self.cdp_url)
+            await silence_media_on_browser(browser)
+            context = browser.contexts[0] if browser.contexts else await browser.new_context()
+            page = await _dedicated_page(context, urls[0])
+            target_courses = [{"url": u, "title": None} for u in urls]
+            result = await self._complete_course_list(
+                context, page, target_courses, prefer_direct_api
+            )
+            result["course_urls"] = urls
+            result["total_courses"] = len(urls)
+            return result
+
